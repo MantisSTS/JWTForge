@@ -1,0 +1,464 @@
+package forge;
+
+import burp.api.montoya.core.ToolType;
+
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import java.util.Set;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Map;
+import java.util.Set;
+
+/** Exercises the identity/freshness logic without Burp. Run via test.sh. */
+public final class SelfTest {
+
+    private static int failures;
+
+    public static void main(String[] args) {
+        Set<String> vol = Config.DEFAULT_VOLATILE;
+
+        String base = "{\"sub\":\"7f3a-user-1\",\"iss\":\"https://id.target.tld/realms/app\","
+                + "\"aud\":\"app-api\",\"azp\":\"web\",\"preferred_username\":\"alice\","
+                + "\"realm_access\":{\"roles\":[\"user\",\"viewer\"]},\"scope\":\"openid profile\"";
+
+        Jwt t1 = jwt("RS256", base + ",\"iat\":1000,\"exp\":1360,\"jti\":\"aaa\",\"sid\":\"s1\"}");
+        Jwt t2 = jwt("RS256", base + ",\"iat\":1300,\"exp\":1660,\"jti\":\"bbb\",\"sid\":\"s2\"}");
+        // same claims, re-ordered keys and re-ordered role array: still the same principal
+        Jwt t2b = jwt("RS256", "{\"exp\":1660,\"iat\":1300,\"jti\":\"ccc\",\"sid\":\"s3\","
+                + "\"scope\":\"openid profile\",\"realm_access\":{\"roles\":[\"viewer\",\"user\"]},"
+                + "\"preferred_username\":\"alice\",\"azp\":\"web\",\"aud\":\"app-api\","
+                + "\"iss\":\"https://id.target.tld/realms/app\",\"sub\":\"7f3a-user-1\"}");
+
+        eq("refresh of same identity matches", t1.identity(vol), t2.identity(vol));
+        eq("key order and array order do not matter", t2.identity(vol), t2b.identity(vol));
+        yes("later iat is fresher", t2.fresherThan(t1));
+        no("earlier iat is not fresher", t1.fresherThan(t2));
+        no("a token is not fresher than itself", t1.fresherThan(t1));
+
+        // another user, and an escalated copy of the same user: must stay separate
+        Jwt victim = jwt("RS256", base.replace("7f3a-user-1", "9b1c-user-2")
+                .replace("alice", "bob") + ",\"iat\":1300,\"exp\":1660}");
+        Jwt escalated = jwt("RS256", base.replace("[\"user\",\"viewer\"]", "[\"admin\"]")
+                + ",\"iat\":1300,\"exp\":1660}");
+        Jwt unsigned = jwtUnsigned("none", base + ",\"iat\":1300,\"exp\":1660}");
+
+        not("a different sub is a different identity", t1.identity(vol), victim.identity(vol));
+        not("added roles are a different identity", t1.identity(vol), escalated.identity(vol));
+        not("alg:none copy is a different identity", t1.identity(vol), unsigned.identity(vol));
+
+        // the store only ever hands back a newer issue of the same identity
+        TokenStore store = new TokenStore();
+        store.observe(t1, t1.identity(vol), "test");
+        store.observe(victim, victim.identity(vol), "test");
+        nul("nothing fresher known yet", store.fresherThan(t1.identity(vol), t1));
+        store.observe(t2, t2.identity(vol), "test");
+        Jwt got = store.fresherThan(t1.identity(vol), t1);
+        eq("stale token is offered the refreshed one", t2.raw, got == null ? "null" : got.raw);
+        nul("victim token is never offered the attacker's", store.fresherThan(victim.identity(vol), victim));
+        store.observe(t1, t1.identity(vol), "test");
+        eq("an old sighting does not regress the store", t2.raw, store.get(t1.identity(vol)).jwt.raw);
+        store.get(t1.identity(vol)).pinned = true;
+        nul("a pinned identity is left alone", store.fresherThan(t1.identity(vol), t1));
+
+        // a hand-edited exp is only a volatile claim, so Repeater tampering is still refreshed
+        Jwt tampered = jwt("RS256", base + ",\"iat\":1000,\"exp\":9999999999,\"jti\":\"aaa\"}");
+        eq("exp tampering keeps the same identity", t1.identity(vol), tampered.identity(vol));
+
+        // scanning
+        String request = "GET /api/v2/orders?view=all HTTP/1.1\r\n"
+                + "Host: target.tld\r\n"
+                + "Authorization: Bearer " + t1.raw + "\r\n"
+                + "Cookie: lang=en; access_token=" + t2.raw + "; other=x\r\n"
+                + "X-Not-A-Jwt: eyNotBase64!!!.aaa.bbb\r\n"
+                + "Referer: https://target.tld/app?id=QUJDREVGR0g.SUpLTE1OT1A.UVJTVA\r\n\r\n"
+                + "{\"id_token\":\"" + t2b.raw + "\",\"nope\":\"not.a.jwt\"}";
+        Set<String> found = Jwt.scan(request);
+        eq("finds every token and nothing else", "3", String.valueOf(found.size()));
+        yes("finds the header token", found.contains(t1.raw));
+        yes("finds the cookie token", found.contains(t2.raw));
+        yes("finds the body token", found.contains(t2b.raw));
+
+        // expiry maths
+        Jwt live = jwt("RS256", base + ",\"iat\":" + (now() - 60) + ",\"exp\":" + (now() + 300) + "}");
+        Jwt dead = jwt("RS256", base + ",\"iat\":" + (now() - 600) + ",\"exp\":" + (now() - 60) + "}");
+        no("live token is not expired", live.isExpired(0));
+        yes("expired token is reported expired", dead.isExpired(0));
+        yes("countdown is positive while live", live.secondsLeft() > 0);
+
+        // an overridden volatile list
+        Config.class.getName();
+        Set<String> tight = Set.of("iat", "exp");
+        not("jti counts when not marked volatile", t1.identity(tight), t2.identity(tight));
+
+        // malformed input must never throw
+        nul("two-part token without claims", Jwt.parse("eyJhbGciOiJub25lIn0"));
+        nul("garbage is not a jwt", Jwt.parse("not.a.jwt"));
+        nul("payload that is not json", Jwt.parse(b64("{\"alg\":\"none\"}") + "." + b64("hello") + "."));
+        eq("scan tolerates null", "0", String.valueOf(Jwt.scan(null).size()));
+
+        // rewriting a string body/header pair
+        Map<String, String> swaps = new LinkedHashMap<>();
+        swaps.put(t1.raw, t2.raw);
+        String rewritten = request.replace(t1.raw, t2.raw);
+        yes("replacement removes the stale token", !rewritten.contains(t1.raw));
+        yes("replacement inserts the fresh token", rewritten.contains(t2.raw));
+        eq("swap map size", "1", String.valueOf(swaps.size()));
+
+        swapRules(t1, victim, escalated, vol);
+        cookies();
+        markers();
+        similarity();
+        detection();
+
+        System.out.println(failures == 0 ? "\nALL CHECKS PASSED" : "\n" + failures + " CHECK(S) FAILED");
+        System.exit(failures == 0 ? 0 : 1);
+    }
+
+
+    /** Role swapping: explicit, specific-rule-first, and inert until switched on. */
+    private static void swapRules(Jwt attacker, Jwt victim, Jwt admin, java.util.Set<String> vol) {
+        System.out.println("\n-- role swapping --");
+        Config config = new Config(new FakePrefs());
+        String a = attacker.identity(vol);
+        String v = victim.identity(vol);
+        String adm = admin.identity(vol);
+
+        nul("no rules means no swapping", config.matchingRule(a, ToolType.REPEATER));
+
+        SwapRule catchAll = new SwapRule(null, adm);
+        config.addSwapRule(catchAll);
+        nul("rules do nothing until swapping is enabled", config.matchingRule(a, ToolType.REPEATER));
+
+        config.swapEnabled = true;
+        eq("a catch-all rule sends any identity as the target", adm,
+                target(config.matchingRule(a, ToolType.REPEATER)));
+        eq("and applies to the victim too", adm,
+                target(config.matchingRule(v, ToolType.REPEATER)));
+        nul("but never rewrites the target's own token",
+                config.matchingRule(adm, ToolType.REPEATER));
+        nul("and only in the tools it is switched on for",
+                config.matchingRule(a, ToolType.PROXY));
+
+        SwapRule specific = new SwapRule(a, v);
+        config.addSwapRule(specific);
+        eq("a specific rule beats the catch-all", v,
+                target(config.matchingRule(a, ToolType.REPEATER)));
+        eq("other identities still hit the catch-all", adm,
+                target(config.matchingRule(v, ToolType.REPEATER)));
+
+        specific.enabled = false;
+        eq("disabling a rule falls back to the catch-all", adm,
+                target(config.matchingRule(a, ToolType.REPEATER)));
+        yes("the banner knows swapping is live", config.swapActive());
+
+        config.swapEnabled = false;
+        no("and knows when it is not", config.swapActive());
+
+        config.swapEnabled = true;
+        config.setSwapTool(ToolType.PROXY, true);
+        eq("a newly ticked tool takes effect", adm,
+                target(config.matchingRule(a, ToolType.PROXY)));
+        config.clearSwapRules();
+        nul("clearing the rules stops everything", config.matchingRule(a, ToolType.PROXY));
+        no("and the banner goes quiet", config.swapActive());
+
+        // method filtering for shadow replay
+        eq("GET is replayed by default", "true", String.valueOf(config.replayAllows("GET")));
+        eq("DELETE is not", "false", String.valueOf(config.replayAllows("DELETE")));
+        config.replaySafeMethodsOnly = false;
+        eq("unless the operator says so", "true", String.valueOf(config.replayAllows("DELETE")));
+
+        // settings survive a reload of the extension
+        FakePrefs prefs = new FakePrefs();
+        Config first = new Config(prefs);
+        first.setVolatileClaims("iat, exp, my_rotating_claim");
+        first.onlyInScope = false;
+        first.keepAliveLeadSeconds = 45;
+        first.save();
+        Config second = new Config(prefs);
+        yes("claim list is persisted", second.volatileClaims().contains("my_rotating_claim"));
+        no("scope setting is persisted", second.onlyInScope);
+        eq("keepalive lead time is persisted", "45", String.valueOf(second.keepAliveLeadSeconds));
+        eq("but swap rules are never restored", "0", String.valueOf(second.swapRules().size()));
+    }
+
+    private static String target(SwapRule rule) {
+        return rule == null ? "null" : rule.to;
+    }
+
+
+
+    /** Keepalive has to send the current refresh cookie, not the captured one. */
+    private static void cookies() {
+        System.out.println("\n-- cookie jar --");
+        Map<String, String> jar = new LinkedHashMap<>();
+        jar.put("refresh_token", "NEW-REFRESH");
+        jar.put("lang", "en");
+
+        eq("a rotated cookie is brought up to date",
+                "lang=en; refresh_token=NEW-REFRESH; theme=dark",
+                Cookies.mergeHeader("lang=en; refresh_token=OLD-REFRESH; theme=dark", jar));
+        nul("an already-current header is left alone",
+                Cookies.mergeHeader("lang=en; refresh_token=NEW-REFRESH", jar));
+        nul("an empty jar changes nothing",
+                Cookies.mergeHeader("refresh_token=OLD", Map.of()));
+        eq("a valueless flag is preserved", "sticky; refresh_token=NEW-REFRESH",
+                Cookies.mergeHeader("sticky; refresh_token=OLD", jar));
+        eq("a value containing = survives", "refresh_token=NEW-REFRESH; sig=a=b=c",
+                Cookies.mergeHeader("refresh_token=OLD; sig=a=b=c", jar));
+
+        yes("an exact host matches", Cookies.domainMatches("id.target.tld", "id.target.tld"));
+        yes("a dotted parent domain matches", Cookies.domainMatches("id.target.tld", ".target.tld"));
+        yes("a bare parent domain matches", Cookies.domainMatches("id.target.tld", "target.tld"));
+        no("a sibling domain does not", Cookies.domainMatches("id.target.tld", "api.other.tld"));
+        no("a suffix that is not a label boundary does not",
+                Cookies.domainMatches("eviltarget.tld", "target.tld"));
+        no("an empty domain does not", Cookies.domainMatches("id.target.tld", ""));
+    }
+
+
+    /** The values that let a response betray whose data it is. */
+    private static void markers() {
+        System.out.println("\n-- identity markers --");
+        Jwt alice = jwt("RS256", "{\"sub\":\"8c1d4e2a-9f33-4b71-a0c5-77e2d1b6f004\","
+                + "\"email\":\"alice.hughes@target.tld\",\"preferred_username\":\"alice\","
+                + "\"tenant_id\":\"acme-holdings\",\"name\":\"Alice Hughes\",\"uid\":7,"
+                + "\"role\":\"admin\",\"iss\":\"https://id.target.tld\",\"iat\":1000,\"exp\":1360}");
+        Jwt bob = jwt("RS256", "{\"sub\":\"b41f0d77-2c58-41aa-9f3e-0cc1a8e5d912\","
+                + "\"email\":\"bob@target.tld\",\"preferred_username\":\"bobby\","
+                + "\"tenant_id\":\"acme-holdings\",\"name\":\"Bob Stone\",\"uid\":8,"
+                + "\"role\":\"user\",\"iss\":\"https://id.target.tld\",\"iat\":1000,\"exp\":1360}");
+
+        Set<String> all = Markers.of(alice);
+        yes("a uuid sub is a marker", all.contains("8c1d4e2a-9f33-4b71-a0c5-77e2d1b6f004"));
+        yes("an email is a marker", all.contains("alice.hughes@target.tld"));
+        yes("so is its local part, which is what pages render",
+                all.contains("alice.hughes"));
+        yes("a display name is a marker", all.contains("Alice Hughes"));
+        no("a single digit id is not: it would match anything", all.contains("7"));
+        no("the issuer is not a naming claim", all.contains("https://id.target.tld"));
+
+        Set<String> distinctive = Markers.distinctive(alice, bob);
+        yes("alice's own email stays", distinctive.contains("alice.hughes@target.tld"));
+        no("the shared tenant is dropped", distinctive.contains("acme-holdings"));
+
+        Jwt plain = jwt("RS256", "{\"scope\":\"read\",\"client_id\":\"svc\",\"iat\":1,\"exp\":9}");
+        yes("a token with no naming claims yields no markers", Markers.of(plain).isEmpty());
+
+        String page = "<h1>Welcome Alice Hughes</h1><p>alice.hughes@target.tld</p>";
+        eq("every marker in a body is found, regardless of case", "4",
+                String.valueOf(Markers.foundIn(page.toUpperCase(), distinctive).size()));
+        yes("including the email local part on its own",
+                Markers.foundIn("rendered by alice.hughes", distinctive)
+                        .contains("alice.hughes"));
+        eq("and nothing is found in an unrelated page", "0",
+                String.valueOf(Markers.foundIn("<h1>Welcome Bob Stone</h1>", distinctive).size()));
+        eq("an empty body finds nothing", "0",
+                String.valueOf(Markers.foundIn("", distinctive).size()));
+    }
+
+    private static void similarity() {
+        System.out.println("\n-- similarity --");
+        eq("identical bodies score 1.00", "100", pct(Similarity.of("alpha beta", "alpha beta")));
+        eq("a reordered body still scores 1.00", "100",
+                pct(Similarity.of("alpha beta gamma", "gamma alpha beta")));
+        eq("nothing in common scores 0", "0", pct(Similarity.of("alpha", "omega")));
+        eq("two empty bodies are equal", "100", pct(Similarity.of("", "")));
+        eq("an empty body against content scores 0", "0", pct(Similarity.of("", "alpha")));
+        eq("null is handled", "0", pct(Similarity.of(null, "alpha")));
+        yes("the same template with one value changed scores high",
+                Similarity.of("<h1>Dashboard</h1><p>Owner: alice</p><ul><li>a<li>b<li>c</ul>",
+                        "<h1>Dashboard</h1><p>Owner: bob</p><ul><li>a<li>b<li>c</ul>") > 0.8);
+        yes("a login page against a dashboard scores low",
+                Similarity.of("<h1>Dashboard</h1><p>Owner: alice</p><table>rows</table>",
+                        "<h1>Sign in</h1><form><input name=password></form>") < 0.3);
+    }
+
+    private static String pct(double v) {
+        return String.valueOf((int) Math.round(v * 100));
+    }
+
+    /** The verdicts, in the order the detector weighs its evidence. */
+    private static void detection() {
+        System.out.println("\n-- access control verdicts --");
+        Config config = new Config(new FakePrefs());
+        Detector detector = new Detector(config);
+
+        Set<String> aliceOnly = Set.of("alice.hughes@target.tld", "Alice Hughes");
+        Set<String> bobOnly = Set.of("bob@target.tld", "Bob Stone");
+        String aliceRecord = "{\"owner\":\"Alice Hughes\",\"email\":\"alice.hughes@target.tld\","
+                + "\"balance\":4210}";
+        String bobRecord = "{\"owner\":\"Bob Stone\",\"email\":\"bob@target.tld\","
+                + "\"balance\":15}";
+
+        verdict(detector, "the other role receives the subject's record", Detector.Verdict.LEAK,
+                sample(200, aliceRecord), sample(200, aliceRecord), null, aliceOnly, bobOnly);
+        verdict(detector, "a 403 to the other role is enforcement", Detector.Verdict.ENFORCED,
+                sample(200, aliceRecord), sample(403, "{\"error\":\"nope\"}"), null,
+                aliceOnly, bobOnly);
+        verdict(detector, "a denial worded in a 200 is enforcement too",
+                Detector.Verdict.ENFORCED, sample(200, aliceRecord),
+                sample(200, "{\"message\":\"Access denied for this resource\"}"), null,
+                aliceOnly, bobOnly);
+        verdict(detector, "a leak outranks a denial message, so a real bug is never masked",
+                Detector.Verdict.LEAK, sample(200, aliceRecord),
+                sample(200, "{\"message\":\"not authorized\",\"owner\":\"Alice Hughes\"}"), null,
+                aliceOnly, bobOnly);
+        verdict(detector, "the other role getting its own record is correctly scoped",
+                Detector.Verdict.SCOPED, sample(200, aliceRecord), sample(200, bobRecord), null,
+                aliceOnly, bobOnly);
+        verdict(detector, "an endpoint that answers with no credentials is public",
+                Detector.Verdict.PUBLIC, sample(200, aliceRecord), sample(200, aliceRecord),
+                sample(200, aliceRecord), Set.of(), Set.of());
+        verdict(detector, "but a 401 to no credentials is not public",
+                Detector.Verdict.SAME, sample(200, aliceRecord), sample(200, aliceRecord),
+                sample(401, ""), Set.of(), Set.of());
+        verdict(detector, "a leak is still a leak when the endpoint is public too",
+                Detector.Verdict.LEAK, sample(200, aliceRecord), sample(200, aliceRecord),
+                sample(200, aliceRecord), aliceOnly, bobOnly);
+        verdict(detector, "identical bodies with no markers to go on need an eyeball",
+                Detector.Verdict.SAME, sample(200, aliceRecord), sample(200, aliceRecord), null,
+                Set.of(), Set.of());
+        verdict(detector, "a mostly identical body is flagged as near",
+                Detector.Verdict.NEAR, sample(200, "aa bb cc dd ee ff gg hh ii jj kk ll mm nn oo "
+                        + "pp qq rr ss tt uu vv ww xx yy zz a1 b1 c1 d1 e1 f1 g1 h1 i1 j1 k1"),
+                sample(200, "aa bb cc dd ee ff gg hh ii jj kk ll mm nn oo pp qq rr ss tt uu vv "
+                        + "ww xx yy zz a1 b1 c1 d1 e1 f1 g1 h1 i1 j1 zz9"), null,
+                Set.of(), Set.of());
+        verdict(detector, "a substantially different body is low priority",
+                Detector.Verdict.SAME_STATUS, sample(200, aliceRecord),
+                sample(200, "<html><body><h1>Nothing here</h1></body></html>"), null,
+                Set.of(), Set.of());
+        verdict(detector, "a status change is just different", Detector.Verdict.DIFFERENT,
+                sample(200, aliceRecord), sample(302, ""), null, Set.of(), Set.of());
+        verdict(detector, "two empty responses prove nothing", Detector.Verdict.SAME_STATUS,
+                sample(204, ""), sample(204, ""), null, Set.of(), Set.of());
+        verdict(detector, "nothing to conclude if the subject's own request failed",
+                Detector.Verdict.ORIGINAL_FAILED, sample(404, "no"), sample(404, "no"), null,
+                aliceOnly, bobOnly);
+
+        verdict(detector, "a manual replay with no original response says so",
+                Detector.Verdict.ORIGINAL_FAILED, sample(0, ""), sample(200, aliceRecord), null,
+                aliceOnly, bobOnly);
+
+        Detector.Assessment error = detector.judge(sample(200, aliceRecord), null, null,
+                Set.of(), Set.of());
+        eq("no response is an error, not a pass", "ERROR", error.verdict.name());
+
+        // what the operator sees
+        Detector.Assessment leak = detector.judge(sample(200, aliceRecord),
+                sample(200, aliceRecord), null, aliceOnly, bobOnly);
+        yes("the leak explains which value gave it away",
+                leak.detail().contains("alice.hughes@target.tld"));
+        yes("and says the value is in the subject's response as well",
+                leak.detail().toLowerCase().contains("subject's response"));
+        yes("every verdict reports both statuses", leak.detail().contains("subject got 200"));
+        yes("the leaked values are available for reporting",
+                leak.leaked.contains("alice.hughes@target.tld"));
+
+        Detector.Assessment same = detector.judge(sample(200, aliceRecord),
+                sample(200, aliceRecord), null, Set.of(), Set.of());
+        yes("a bare SAME admits it could not confirm a leak from content",
+                same.detail().contains("could not be confirmed"));
+
+        // only the verdicts worth attention are flagged
+        yes("a leak is flagged", Detector.Verdict.LEAK.flagged());
+        yes("so is a public endpoint", Detector.Verdict.PUBLIC.flagged());
+        no("enforcement is not", Detector.Verdict.ENFORCED.flagged());
+        no("nor is correctly scoped data", Detector.Verdict.SCOPED.flagged());
+
+        // operator-tuned detection
+        config.setEnforcedStatuses("418");
+        verdict(detector, "a configured status becomes enforcement", Detector.Verdict.ENFORCED,
+                sample(200, aliceRecord), sample(418, "teapot"), null, Set.of(), Set.of());
+        config.setEnforcementPatterns("computer says no");
+        verdict(detector, "a configured phrase becomes enforcement", Detector.Verdict.ENFORCED,
+                sample(200, aliceRecord), sample(200, "Computer Says No"), null,
+                Set.of(), Set.of());
+        verdict(detector, "and the default phrases no longer apply", Detector.Verdict.SAME_STATUS,
+                sample(200, aliceRecord), sample(200, "{\"message\":\"Access denied\"}"), null,
+                Set.of(), Set.of());
+        yes("a pattern that cannot compile is reported, not swallowed",
+                config.setEnforcementPatterns("valid\na[a-").contains("a[a-"));
+        eq("and the ones that do compile are kept", "1",
+                String.valueOf(config.enforcementPatterns().size()));
+        config.nearThreshold = 0.1;
+        verdict(detector, "a loosened threshold catches more", Detector.Verdict.NEAR,
+                sample(200, "alpha beta gamma delta epsilon zeta eta theta iota kappa"),
+                sample(200, "alpha beta gamma lambda mu nu xi omicron pi rho sigma"),
+                null, Set.of(), Set.of());
+        config.nearThreshold = 0.9;
+        verdict(detector, "and a tightened one catches less", Detector.Verdict.SAME_STATUS,
+                sample(200, "alpha beta gamma delta epsilon zeta eta theta iota kappa"),
+                sample(200, "alpha beta gamma lambda mu nu xi omicron pi rho sigma"),
+                null, Set.of(), Set.of());
+    }
+
+    private static Detector.Sample sample(int status, String body) {
+        return new Detector.Sample((short) status, body.length(), body);
+    }
+
+    private static void verdict(Detector detector, String what, Detector.Verdict expected,
+                                Detector.Sample original, Detector.Sample replay,
+                                Detector.Sample unauth, Set<String> subjectMarkers,
+                                Set<String> attackerMarkers) {
+        Detector.Assessment a = detector.judge(original, replay, unauth, subjectMarkers,
+                attackerMarkers);
+        eq(what, expected.name(), a.verdict.name());
+    }
+
+    private static long now() {
+        return System.currentTimeMillis() / 1000L;
+    }
+
+    private static Jwt jwt(String alg, String payload) {
+        String raw = b64("{\"alg\":\"" + alg + "\",\"typ\":\"JWT\",\"kid\":\"k1\"}")
+                + "." + b64(payload) + "." + b64("signature-" + payload.hashCode());
+        Jwt j = Jwt.parse(raw);
+        if (j == null) {
+            throw new IllegalStateException("fixture did not parse: " + payload);
+        }
+        return j;
+    }
+
+    private static Jwt jwtUnsigned(String alg, String payload) {
+        String raw = b64("{\"alg\":\"" + alg + "\",\"typ\":\"JWT\",\"kid\":\"k1\"}") + "." + b64(payload) + ".";
+        return Jwt.parse(raw);
+    }
+
+    private static String b64(String s) {
+        return Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(s.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static void eq(String what, String expected, String actual) {
+        report(expected.equals(actual), what, "expected <" + Jwt.trim(expected, 70)
+                + "> got <" + Jwt.trim(actual, 70) + ">");
+    }
+
+    private static void not(String what, String a, String b) {
+        report(!a.equals(b), what, "both were <" + Jwt.trim(a, 70) + ">");
+    }
+
+    private static void yes(String what, boolean condition) {
+        report(condition, what, "expected true");
+    }
+
+    private static void no(String what, boolean condition) {
+        report(!condition, what, "expected false");
+    }
+
+    private static void nul(String what, Object value) {
+        report(value == null, what, "expected null, got " + value);
+    }
+
+    private static void report(boolean ok, String what, String detail) {
+        if (ok) {
+            System.out.println("  ok   " + what);
+        } else {
+            failures++;
+            System.out.println("  FAIL " + what + "   (" + detail + ")");
+        }
+    }
+}
