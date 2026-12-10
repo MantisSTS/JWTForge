@@ -78,6 +78,18 @@ final class Config {
     volatile int keepAliveNoExpiryIntervalSeconds = 120;
     /** Take cookie values from Burp's cookie jar, for providers that rotate refresh cookies. */
     volatile boolean keepAliveUseCookieJar = true;
+    /**
+     * Put cookies the keepalive response sets back into Burp's cookie jar. Without this
+     * a rotated refresh cookie is lost, because the jar does not watch extension traffic.
+     */
+    volatile boolean keepAliveStoreCookies = true;
+    /**
+     * Follow a session whose re-issued token carries slightly different claims, as long
+     * as it names the same subject and is the same kind of token.
+     */
+    volatile boolean keepAliveFollowReissue = true;
+    /** How far a repeatedly failing keepalive backs off before it stops lengthening. */
+    volatile int keepAliveMaxBackoffSeconds = 300;
 
     private volatile Set<ToolType> rewriteTools =
             EnumSet.of(ToolType.PROXY, ToolType.REPEATER, ToolType.INTRUDER, ToolType.SCANNER);
@@ -285,6 +297,9 @@ final class Config {
         prefs.setString("enforcedStatuses", enforcedStatusesText());
         prefs.setString("enforcementPatterns", enforcementPatternsText());
         prefs.setBoolean("keepAliveUseCookieJar", keepAliveUseCookieJar);
+        prefs.setBoolean("keepAliveStoreCookies", keepAliveStoreCookies);
+        prefs.setBoolean("keepAliveFollowReissue", keepAliveFollowReissue);
+        prefs.setInteger("keepAliveMaxBackoffSeconds", keepAliveMaxBackoffSeconds);
         prefs.setInteger("keepAliveLeadSeconds", keepAliveLeadSeconds);
         prefs.setInteger("keepAliveMinGapSeconds", keepAliveMinGapSeconds);
         prefs.setString("rewriteTools", join(rewriteTools));
@@ -327,6 +342,9 @@ final class Config {
             }
         }
         keepAliveUseCookieJar = bool("keepAliveUseCookieJar", keepAliveUseCookieJar);
+        keepAliveStoreCookies = bool("keepAliveStoreCookies", keepAliveStoreCookies);
+        keepAliveFollowReissue = bool("keepAliveFollowReissue", keepAliveFollowReissue);
+        keepAliveMaxBackoffSeconds = num("keepAliveMaxBackoffSeconds", keepAliveMaxBackoffSeconds);
         keepAliveLeadSeconds = num("keepAliveLeadSeconds", keepAliveLeadSeconds);
         keepAliveMinGapSeconds = num("keepAliveMinGapSeconds", keepAliveMinGapSeconds);
         replayMaxRows = num("replayMaxRows", replayMaxRows);

@@ -64,17 +64,39 @@ final class TokenStore {
     }
 
     private final Map<String, Entry> byIdentity = new ConcurrentHashMap<>();
+
+    /**
+     * Old identity fingerprint to the one that replaced it. A re-issued token sometimes
+     * carries a claim the previous one did not (amr and acr commonly drop once a login
+     * is no longer fresh), which changes the fingerprint even though it is the same
+     * session. Following these keeps a request holding the older token refreshable.
+     */
+    private final Map<String, String> replacedBy = new ConcurrentHashMap<>();
     private volatile Runnable onChange = () -> { };
 
     void onChange(Runnable r) {
         this.onChange = r;
     }
 
+    /** Follows any chain of re-issues to the identity that is current. */
+    String resolve(String identity) {
+        String current = identity;
+        for (int hop = 0; hop < 8; hop++) {
+            String next = replacedBy.get(current);
+            if (next == null || next.equals(current)) {
+                return current;
+            }
+            current = next;
+        }
+        return current;
+    }
+
     /**
      * Records a sighting. Returns true when this token became the identity's newest,
      * which is what the UI reports as a refresh.
      */
-    boolean observe(Jwt jwt, String identity, String source) {
+    boolean observe(Jwt jwt, String rawIdentity, String source) {
+        String identity = resolve(rawIdentity);
         boolean[] replaced = {false};
         Entry e = byIdentity.computeIfAbsent(identity, k -> {
             replaced[0] = true;
@@ -104,7 +126,7 @@ final class TokenStore {
      * overwritten by one detected automatically.
      */
     void noteRefreshRequest(String identity, HttpRequest request, boolean manual) {
-        Entry e = byIdentity.get(identity);
+        Entry e = byIdentity.get(resolve(identity));
         if (e == null || request == null) {
             return;
         }
@@ -121,7 +143,7 @@ final class TokenStore {
 
     /** The newest token for an identity, when it beats the one in hand. */
     Jwt fresherThan(String identity, Jwt current) {
-        Entry e = byIdentity.get(identity);
+        Entry e = byIdentity.get(resolve(identity));
         if (e == null || e.pinned) {
             return null;
         }
@@ -131,17 +153,17 @@ final class TokenStore {
 
     /** The newest token for an identity, whatever is in hand. Used by swap rules. */
     Jwt freshest(String identity) {
-        Entry e = byIdentity.get(identity);
+        Entry e = byIdentity.get(resolve(identity));
         return e == null ? null : e.jwt;
     }
 
     String name(String identity) {
-        Entry e = byIdentity.get(identity);
+        Entry e = byIdentity.get(resolve(identity));
         return e == null ? "(unknown identity)" : e.name();
     }
 
     void countSwap(String identity) {
-        Entry e = byIdentity.get(identity);
+        Entry e = byIdentity.get(resolve(identity));
         if (e != null) {
             e.swaps.incrementAndGet();
         }
@@ -185,16 +207,59 @@ final class TokenStore {
     }
 
     Entry get(String identity) {
-        return byIdentity.get(identity);
+        return byIdentity.get(resolve(identity));
+    }
+
+    /**
+     * Moves everything the operator set up on one identity across to the re-issue that
+     * replaced it, and leaves a redirect behind so a request still holding the older
+     * token resolves here. Returns the entry now carrying the session.
+     *
+     * <p>Only the keeper calls this, and only when the new token names the same subject
+     * and is the same kind of token, so an id_token never takes an access token's place.
+     */
+    Entry adopt(String oldIdentity, String newIdentity) {
+        Entry from = byIdentity.get(oldIdentity);
+        Entry to = byIdentity.get(newIdentity);
+        if (from == null || to == null || from == to) {
+            return to;
+        }
+        synchronized (to) {
+            if (to.alias == null || to.alias.isBlank()) {
+                to.alias = from.alias;
+            }
+            if (to.refreshRequest == null || (from.refreshRequestManual && !to.refreshRequestManual)) {
+                to.refreshRequest = from.refreshRequest;
+                to.refreshRequestManual = from.refreshRequestManual;
+            }
+            to.keepAlive = from.keepAlive;
+            to.keepAliveFailures = 0;
+            to.lastKeepAliveMs = from.lastKeepAliveMs;
+            to.pinned = from.pinned;
+            to.testSubject = from.testSubject;
+            to.replayAs = from.replayAs;
+            to.seen.addAndGet(from.seen.get());
+            to.swaps.addAndGet(from.swaps.get());
+            to.refreshes.addAndGet(from.refreshes.get());
+            to.keepAlives.addAndGet(from.keepAlives.get());
+        }
+        replacedBy.put(oldIdentity, newIdentity);
+        byIdentity.remove(oldIdentity);
+        onChange.run();
+        return to;
     }
 
     void forget(String identity) {
-        byIdentity.remove(identity);
+        String resolved = resolve(identity);
+        byIdentity.remove(resolved);
+        replacedBy.entrySet().removeIf(e -> e.getValue().equals(resolved)
+                || e.getKey().equals(resolved));
         onChange.run();
     }
 
     void clear() {
         byIdentity.clear();
+        replacedBy.clear();
         onChange.run();
     }
 

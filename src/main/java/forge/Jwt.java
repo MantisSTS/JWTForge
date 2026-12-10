@@ -1,12 +1,15 @@
 package forge;
 
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -133,6 +136,64 @@ final class Jwt {
             sb.append(e.getKey()).append('=').append(trim(e.getValue(), 40));
         }
         return sb.length() == 0 ? "(no claims)" : sb.toString();
+    }
+
+    /**
+     * Who the token is about, independent of how the rest of the payload is shaped.
+     * Two tokens sharing this are the same human, even when a re-issue added or dropped
+     * a claim and so changed the identity fingerprint. Null when nothing names a user.
+     */
+    String subjectKey() {
+        String[] keys = {"sub", "user_id", "userid", "uid", "oid", "preferred_username",
+                "username", "user_name", "email", "upn", "unique_name"};
+        for (String k : keys) {
+            String v = Json.text(claims, k);
+            if (v != null && !v.isBlank()) {
+                return k + "=" + v.trim().toLowerCase(java.util.Locale.ROOT);
+            }
+        }
+        return null;
+    }
+
+    /**
+     * What kind of token this is, so that an id_token is never mistaken for the access
+     * token it was issued alongside: those name the same person but are not swappable.
+     */
+    String kindKey() {
+        String aud = Json.text(claims, "aud");
+        String typ = Json.text(claims, "typ");
+        String azp = Json.text(claims, "azp");
+        String hdr = header.get("typ") == null ? "" : String.valueOf(header.get("typ"));
+        return (aud == null ? "" : aud) + "|" + (typ == null ? "" : typ)
+                + "|" + (azp == null ? "" : azp) + "|" + hdr;
+    }
+
+    /** Names the claims that differ between two tokens, for the log line. */
+    static String describeDrift(Jwt before, Jwt after) {
+        if (before == null || after == null) {
+            return "no comparison available";
+        }
+        java.util.Set<String> keys = new TreeSet<>(before.claims.keySet());
+        keys.addAll(after.claims.keySet());
+        List<String> changed = new ArrayList<>();
+        for (String k : keys) {
+            Object a = before.claims.get(k);
+            Object b = after.claims.get(k);
+            String left = a == null ? null : Json.canonical(a);
+            String right = b == null ? null : Json.canonical(b);
+            if (left == null) {
+                changed.add("+" + k);
+            } else if (right == null) {
+                changed.add("-" + k);
+            } else if (!left.equals(right)) {
+                changed.add("~" + k);
+            }
+            if (changed.size() == 8) {
+                changed.add("...");
+                break;
+            }
+        }
+        return changed.isEmpty() ? "identical claims" : String.join(" ", changed);
     }
 
     /** Roles/scopes, for spotting at a glance that a token is the privileged one. */

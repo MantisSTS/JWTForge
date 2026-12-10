@@ -266,8 +266,23 @@ Only the first four are flagged. **Show flagged only** filters to those.
 - The replay goes out with current tokens substituted *and* cookie values taken from
   **Burp's cookie jar**, which is what makes it survive providers that rotate the httpOnly
   refresh cookie on every use.
-- Three replays in a row that produce no newer token switch keepalive off for that session
-  and say why in the Activity log. It will not sit there hammering a dead refresh token.
+- Cookies the keepalive response sets are **put back into the cookie jar**. This matters more
+  than it sounds: Burp's jar only records cookies from the tools ticked in its own settings,
+  and extension traffic is never one of them, so without this a rotated refresh cookie is
+  lost and the next keepalive replays a spent one. Untick *store cookies it sets back* to
+  leave the jar alone.
+- A re-issued token whose claims have **drifted** is followed. Providers commonly drop `amr`
+  and `acr` once a login is no longer fresh, which changes the fingerprint even though it is
+  the same session. When the new token names the same subject and is the same kind of token
+  (same `aud`, `typ` and `azp`), the session carries on in the new row and requests still
+  holding the old token are refreshed to it. Untick *follow re-issued claims* to disable.
+- A failing keepalive **backs off and keeps trying**: 20s, 40s, 80s and so on up to 5 minutes.
+  It never switches itself off, because an overnight run should survive a dropped VPN or a
+  provider having a bad minute. After three failures in a row the Activity log says so once,
+  with what to do about it.
+- If Burp or the machine is **suspended**, no keepalive fires while it is asleep. On waking
+  the log says how long the gap was, so a dead session in the morning is explained rather
+  than silent. Nothing can save a session whose refresh token expired during the gap.
 - Keepalive requests carry the bypass header, so a live swap rule can never hijack the
   refresh call itself.
 
@@ -366,6 +381,14 @@ Stated plainly, because a tool that overstates itself is worse than no tool.
 - It cannot follow a rotating refresh token that is **opaque and in the body**: the captured
   request would resend a spent one. Rotating refresh *cookies* are handled via the cookie
   jar, and a refresh token that is itself a JWT is tracked and substituted like any other.
+- No keepalive fires while Burp or the host is suspended. Sleeping through a refresh token's
+  lifetime ends the session, and no extension can prevent that.
+- It cannot beat a server-side **absolute** session cap. Keepalive defeats idle timeouts; an
+  identity provider that ends every session after a fixed number of hours will still end
+  yours, however fresh the access token is.
+- Keepalive ticks are **not restored** when the extension reloads, by the same rule that
+  keeps swapping and replay off at load. After reloading Burp, re-tick the sessions you want
+  kept alive.
 
 ---
 
@@ -373,7 +396,7 @@ Stated plainly, because a tool that overstates itself is worse than no tool.
 
 ```bash
 ./build.sh    # fetch the API jar, compile, write jwt-forge.jar
-./test.sh     # 114 self-checks, no Burp required
+./test.sh     # 145 self-checks, no Burp required
 ```
 
 The self-checks cover identity matching and normalisation, cross-session isolation, freshness

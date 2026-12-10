@@ -316,10 +316,29 @@ final class ForgeTab extends JPanel {
         });
         row3.add(lead);
         row3.add(new JLabel("seconds left"));
-        row3.add(check("take cookies from Burp's cookie jar", config.keepAliveUseCookieJar, v -> {
-            config.keepAliveUseCookieJar = v;
+        JCheckBox jar = check("take cookies from Burp's cookie jar",
+                config.keepAliveUseCookieJar, v -> {
+                    config.keepAliveUseCookieJar = v;
+                    config.save();
+                });
+        jar.setToolTipText("Sends the newest value the jar holds for each cookie the stored "
+                + "refresh request carries.");
+        row3.add(jar);
+        JCheckBox put = check("store cookies it sets back", config.keepAliveStoreCookies, v -> {
+            config.keepAliveStoreCookies = v;
             config.save();
-        }));
+        });
+        put.setToolTipText("Burp's cookie jar does not watch extension traffic, so without this "
+                + "a rotated refresh cookie is lost and the next keepalive replays a spent one.");
+        row3.add(put);
+        JCheckBox follow = check("follow re-issued claims", config.keepAliveFollowReissue, v -> {
+            config.keepAliveFollowReissue = v;
+            config.save();
+        });
+        follow.setToolTipText("A re-issued token sometimes drops a claim such as amr or acr, "
+                + "which changes its identity fingerprint. Same subject and same kind of token "
+                + "means the session carries on here.");
+        row3.add(follow);
         outer.add(row3);
         return outer;
     }

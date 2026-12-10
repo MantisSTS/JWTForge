@@ -107,6 +107,8 @@ public final class SelfTest {
 
         swapRules(t1, victim, escalated, vol);
         cookies();
+        setCookies();
+        reissue();
         markers();
         similarity();
         detection();
@@ -430,6 +432,117 @@ public final class SelfTest {
     private static String b64(String s) {
         return Base64.getUrlEncoder().withoutPadding()
                 .encodeToString(s.getBytes(StandardCharsets.UTF_8));
+    }
+
+
+    /** Parsing the Set-Cookie headers a keepalive response rotates its refresh token in. */
+    private static void setCookies() {
+        System.out.println("\n-- set-cookie --");
+
+        SetCookies.Parsed p = SetCookies.parse(
+                "refresh_token=ROTATED-2; Path=/auth; Domain=.target.tld; HttpOnly; Secure; "
+                + "SameSite=None; Max-Age=3600", "id.target.tld", "/auth/token");
+        eq("name is read", "refresh_token", p.name);
+        eq("value is read", "ROTATED-2", p.value);
+        eq("path attribute wins over the default", "/auth", p.path);
+        eq("a leading dot is dropped from the domain", "target.tld", p.domain);
+        yes("Max-Age becomes an expiry in the future",
+                p.expires != null && p.expires.isAfter(java.time.ZonedDateTime.now()));
+
+        SetCookies.Parsed bare = SetCookies.parse("session=abc", "app.target.tld", "/a/b/c");
+        eq("a cookie with no attributes defaults its domain to the host",
+                "app.target.tld", bare.domain);
+        eq("default path drops the last segment", "/a/b", bare.path);
+        nul("a session cookie has no expiry", bare.expires);
+        eq("default path of a top-level request is root", "/", SetCookies.defaultPath("/token"));
+        eq("default path of an empty path is root", "/", SetCookies.defaultPath(null));
+
+        SetCookies.Parsed expires = SetCookies.parse(
+                "a=b; Expires=Wed, 09 Jun 2027 10:18:14 GMT", "target.tld", "/");
+        yes("an Expires date is parsed", expires.expires != null);
+
+        // A value containing '=' (base64 padding) must survive intact.
+        eq("padding in the value is kept", "eyJhIjoxfQ==",
+                SetCookies.parse("t=eyJhIjoxfQ==; Path=/", "target.tld", "/").value);
+
+        nul("a header with no pair yields nothing",
+                SetCookies.parse("HttpOnly; Secure", "target.tld", "/"));
+        nul("an empty header yields nothing", SetCookies.parse("", "target.tld", "/"));
+        eq("every cookie in a response is read", "2", String.valueOf(SetCookies.all(
+                java.util.Arrays.asList("a=1", "b=2; Path=/x"), "target.tld", "/").size()));
+    }
+
+    /** Following a session whose re-issued token carries slightly different claims. */
+    private static void reissue() {
+        System.out.println("\n-- re-issued tokens --");
+
+        String who = "\"sub\":\"7f3a-user-1\",\"aud\":\"app-api\",\"azp\":\"web\","
+                + "\"iss\":\"https://id.target.tld/realms/app\"";
+        // The first token is from a fresh login, so it carries amr and acr.
+        Jwt login = jwt("RS256", "{" + who + ",\"amr\":[\"pwd\",\"mfa\"],\"acr\":\"2\","
+                + "\"iat\":1000,\"exp\":1360}");
+        // The refresh drops both, which changes the identity fingerprint.
+        Jwt refreshed = jwt("RS256", "{" + who + ",\"iat\":1300,\"exp\":1660}");
+        Jwt otherUser = jwt("RS256", "{\"sub\":\"9b1c-user-2\",\"aud\":\"app-api\","
+                + "\"azp\":\"web\",\"iss\":\"https://id.target.tld/realms/app\","
+                + "\"iat\":1300,\"exp\":1660}");
+        // Issued in the same response, same person, but a different kind of token.
+        Jwt idToken = jwt("RS256", "{\"sub\":\"7f3a-user-1\",\"aud\":\"web-client\","
+                + "\"azp\":\"web\",\"iss\":\"https://id.target.tld/realms/app\","
+                + "\"iat\":1300,\"exp\":1660}");
+
+        not("dropping amr and acr changes the fingerprint",
+                login.identity(Config.DEFAULT_VOLATILE), refreshed.identity(Config.DEFAULT_VOLATILE));
+        eq("but the subject key is unchanged", login.subjectKey(), refreshed.subjectKey());
+        not("a different user has a different subject key",
+                login.subjectKey(), otherUser.subjectKey());
+        eq("the same kind of token", login.kindKey(), refreshed.kindKey());
+        not("an id_token is a different kind", login.kindKey(), idToken.kindKey());
+
+        Map<String, Jwt> learned = new LinkedHashMap<>();
+        learned.put("id-of-refreshed", refreshed);
+        learned.put("id-of-idtoken", idToken);
+        learned.put("id-of-other", otherUser);
+        eq("the re-issue of this session is picked out",
+                "id-of-refreshed", SessionKeeper.reissueOf(login, learned));
+
+        Map<String, Jwt> onlyOthers = new LinkedHashMap<>();
+        onlyOthers.put("id-of-idtoken", idToken);
+        onlyOthers.put("id-of-other", otherUser);
+        nul("nobody else's token is adopted", SessionKeeper.reissueOf(login, onlyOthers));
+
+        Map<String, Jwt> stale = new LinkedHashMap<>();
+        stale.put("id-of-stale", jwt("RS256", "{" + who + ",\"iat\":500,\"exp\":860}"));
+        nul("an older token is not adopted", SessionKeeper.reissueOf(login, stale));
+
+        Jwt anonymous = jwt("RS256", "{\"iss\":\"https://id.target.tld\",\"iat\":1000}");
+        Map<String, Jwt> any = new LinkedHashMap<>();
+        any.put("id-of-refreshed", refreshed);
+        nul("a token naming no subject adopts nothing",
+                SessionKeeper.reissueOf(anonymous, any));
+
+        yes("the drift is described for the log",
+                Jwt.describeDrift(login, refreshed).contains("-amr")
+                        && Jwt.describeDrift(login, refreshed).contains("-acr"));
+        eq("identical claims are reported as such", "identical claims",
+                Jwt.describeDrift(refreshed, refreshed));
+
+        // The store follows the redirect, so a request still holding the old token is
+        // refreshed to the new one instead of being left to expire.
+        TokenStore store = new TokenStore();
+        String oldId = login.identity(Config.DEFAULT_VOLATILE);
+        String newId = refreshed.identity(Config.DEFAULT_VOLATILE);
+        store.observe(login, oldId, "test");
+        store.get(oldId).keepAlive = true;
+        store.get(oldId).alias = "alice";
+        store.observe(refreshed, newId, "test");
+        store.adopt(oldId, newId);
+        eq("the old fingerprint now resolves to the re-issue", newId, store.resolve(oldId));
+        eq("a request holding the old token is refreshed to the new one",
+                refreshed.raw, store.fresherThan(oldId, login).raw);
+        yes("keepalive carries across", store.get(oldId).keepAlive);
+        eq("so does the operator's name for it", "alice", store.get(oldId).name());
+        eq("the two entries have become one", "1", String.valueOf(store.size()));
     }
 
     private static void eq(String what, String expected, String actual) {

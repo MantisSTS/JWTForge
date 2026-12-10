@@ -33,7 +33,7 @@ import java.util.TreeSet;
 public class JWTForge implements BurpExtension {
 
     static final String NAME = "JWT Forge";
-    static final String VERSION = "1.1";
+    static final String VERSION = "1.2";
 
     private MontoyaApi api;
     private Config config;

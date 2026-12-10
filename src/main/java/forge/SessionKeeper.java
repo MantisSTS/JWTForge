@@ -10,6 +10,10 @@ import burp.api.montoya.http.message.responses.HttpResponse;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -18,12 +22,18 @@ import java.util.concurrent.TimeUnit;
  * Replays each identity's refresh request shortly before its token expires, so a role
  * you are not actively browsing as is still usable when you come to swap into it.
  *
- * <p>Nothing is sent until the operator ticks keepalive for that identity, and three
- * replays in a row that fail to produce a newer token switch it off again.
+ * <p>Nothing is sent until the operator ticks keepalive for that identity. A keepalive
+ * that fails backs off rather than giving up: an overnight run should survive a dropped
+ * VPN, a sleeping laptop or a provider having a bad minute, and only the operator
+ * switches it off.
  */
 final class SessionKeeper {
 
-    private static final int FAILURES_BEFORE_GIVING_UP = 3;
+    /** After this many failures in a row the log says so once, loudly. */
+    private static final int FAILURES_BEFORE_WARNING = 3;
+    private static final long TICK_SECONDS = 5;
+    /** A gap longer than this between ticks means the machine was not running. */
+    private static final long SLEEP_GAP_MS = 60_000;
     private static final DateTimeFormatter CLOCK =
             DateTimeFormatter.ofPattern("HH:mm:ss").withZone(ZoneOffset.UTC);
 
@@ -32,6 +42,8 @@ final class SessionKeeper {
     private final TokenStore store;
     private final ForgeTab tab;
     private final ScheduledExecutorService executor;
+
+    private volatile long lastTickMs;
 
     SessionKeeper(MontoyaApi api, Config config, TokenStore store, ForgeTab tab) {
         this.api = api;
@@ -46,7 +58,8 @@ final class SessionKeeper {
     }
 
     void start() {
-        executor.scheduleWithFixedDelay(this::tick, 5, 5, TimeUnit.SECONDS);
+        lastTickMs = System.currentTimeMillis();
+        executor.scheduleWithFixedDelay(this::tick, TICK_SECONDS, TICK_SECONDS, TimeUnit.SECONDS);
     }
 
     void stop() {
@@ -54,6 +67,24 @@ final class SessionKeeper {
     }
 
     private void tick() {
+        long now = System.currentTimeMillis();
+        long sinceLastTick = now - lastTickMs;
+        lastTickMs = now;
+
+        // Nothing is scheduled while the host is suspended, so a token that should have
+        // been refreshed at 02:00 simply was not. Say so: waking to a dead session with
+        // a silent log is what makes this look like keepalive never ran.
+        if (sinceLastTick > SLEEP_GAP_MS) {
+            tab.log("keepalive paused for " + describe(sinceLastTick / 1000)
+                    + " (Burp or the machine was suspended). Catching up now; any session"
+                    + " whose refresh token expired in that window needs a fresh login.");
+            for (TokenStore.Entry entry : store.entries()) {
+                if (entry.keepAlive) {
+                    entry.keepAliveFailures = 0;   // the gap was ours, not the server's
+                }
+            }
+        }
+
         if (!config.enabled) {
             return;
         }
@@ -61,10 +92,20 @@ final class SessionKeeper {
             try {
                 maybeRefresh(entry);
             } catch (Throwable t) {
-                entry.keepAliveStatus = "error: " + t;
+                entry.keepAliveFailures++;
+                entry.keepAliveStatus = "error: " + t + " (retrying in "
+                        + backoffSeconds(entry) + "s)";
                 api.logging().logToError("JWT Forge keepalive for " + entry.name() + ": " + t);
             }
         }
+    }
+
+    /** How long to wait after a failure: the gap doubles each time, up to the cap. */
+    int backoffSeconds(TokenStore.Entry entry) {
+        int base = Math.max(1, config.keepAliveMinGapSeconds);
+        int failures = Math.min(entry.keepAliveFailures, 16);
+        long gap = base * (1L << failures);
+        return (int) Math.min(gap, Math.max(base, config.keepAliveMaxBackoffSeconds));
     }
 
     private void maybeRefresh(TokenStore.Entry entry) {
@@ -73,7 +114,7 @@ final class SessionKeeper {
             return;
         }
         long now = System.currentTimeMillis();
-        if (now - entry.lastKeepAliveMs < config.keepAliveMinGapSeconds * 1000L) {
+        if (now - entry.lastKeepAliveMs < backoffSeconds(entry) * 1000L) {
             return;
         }
         Long secondsLeft = entry.jwt.secondsLeft();
@@ -92,6 +133,7 @@ final class SessionKeeper {
 
         entry.lastKeepAliveMs = now;
         String before = entry.jwt.raw;
+        Jwt previous = entry.jwt;
 
         // The bypass header stops our own handler from rewriting or role-swapping this
         // request. Burp strips it again on the way out.
@@ -106,47 +148,149 @@ final class SessionKeeper {
         entry.keepAlives.incrementAndGet();
 
         short status = result.hasResponse() ? result.response().statusCode() : (short) 0;
+        Map<String, Jwt> learned = new LinkedHashMap<>();
+        int storedCookies = 0;
         if (result.hasResponse()) {
-            learn(result.response());
+            learned = learn(result.response());
+            if (config.keepAliveStoreCookies) {
+                storedCookies = storeCookies(result.response(), request);
+            }
         }
 
+        TokenStore.Entry live = entry;
         boolean refreshed = entry.jwt != null && !entry.jwt.raw.equals(before);
+
+        // The provider re-issued, but the new token's claims differ enough to fingerprint
+        // as somebody else. Same subject and same kind of token means it is this session,
+        // so carry the keepalive across rather than counting a failure and stalling.
+        if (!refreshed && config.keepAliveFollowReissue) {
+            String reissued = reissueOf(previous, learned);
+            if (reissued != null) {
+                live = store.adopt(entry.identity, reissued);
+                refreshed = live != null && live.jwt != null;
+                if (refreshed) {
+                    tab.log("keepalive followed " + entry.name() + " to a re-issued token whose"
+                            + " claims changed (" + Jwt.describeDrift(previous, live.jwt)
+                            + "). Requests still holding the old token are refreshed to it.");
+                }
+            }
+        }
+        if (live == null) {
+            live = entry;
+        }
+
         if (refreshed) {
-            entry.keepAliveFailures = 0;
-            Long left = entry.jwt.secondsLeft();
-            entry.keepAliveStatus = "refreshed " + CLOCK.format(Instant.now())
-                    + " (" + status + (left == null ? "" : ", " + left + "s left") + ")";
-            tab.log("keepalive refreshed " + entry.name() + " via " + refreshRequest.method() + " "
+            live.keepAliveFailures = 0;
+            Long left = live.jwt.secondsLeft();
+            live.keepAliveStatus = "refreshed " + CLOCK.format(Instant.now())
+                    + " (" + status + (left == null ? "" : ", " + left + "s left")
+                    + (storedCookies > 0 ? ", " + storedCookies + " cookie"
+                        + (storedCookies == 1 ? "" : "s") + " stored" : "") + ")";
+            tab.log("keepalive refreshed " + live.name() + " via " + refreshRequest.method() + " "
                     + Jwt.trim(refreshRequest.pathWithoutQuery(), 50) + " -> " + status
                     + (left == null ? "" : ", good for another " + left + "s"));
         } else {
             entry.keepAliveFailures++;
-            entry.keepAliveStatus = "no new token (" + status + ") x" + entry.keepAliveFailures;
-            if (entry.keepAliveFailures >= FAILURES_BEFORE_GIVING_UP) {
-                entry.keepAlive = false;
-                entry.keepAliveStatus = "gave up after " + entry.keepAliveFailures
-                        + " replays with no new token (" + status + ")";
-                tab.log("keepalive off for " + entry.name() + ": " + entry.keepAliveFailures
+            int retry = backoffSeconds(entry);
+            entry.keepAliveStatus = "no new token (" + status + ") x" + entry.keepAliveFailures
+                    + ", retrying in " + retry + "s";
+            if (entry.keepAliveFailures == FAILURES_BEFORE_WARNING) {
+                tab.log("keepalive for " + entry.name() + ": " + entry.keepAliveFailures
                         + " replays of " + refreshRequest.method() + " "
                         + Jwt.trim(refreshRequest.pathWithoutQuery(), 50)
-                        + " returned no newer token (last status " + status
-                        + "). Log in again, or set the refresh request by hand.");
+                        + " returned no newer token (last status " + status + "). Still trying,"
+                        + " backing off to " + retry + "s. If the provider rotates a refresh"
+                        + " token in the body rather than a cookie, this cannot work: log in"
+                        + " again and set the refresh request by hand.");
             }
         }
     }
 
+    /**
+     * Picks the token in a keepalive response that is this session re-issued: same
+     * subject, same kind of token, and newer than the one we hold.
+     */
+    static String reissueOf(Jwt previous, Map<String, Jwt> learned) {
+        String subject = previous == null ? null : previous.subjectKey();
+        if (subject == null) {
+            return null;
+        }
+        String kind = previous.kindKey();
+        String best = null;
+        Jwt bestJwt = null;
+        for (Map.Entry<String, Jwt> e : learned.entrySet()) {
+            Jwt jwt = e.getValue();
+            if (!subject.equals(jwt.subjectKey()) || !kind.equals(jwt.kindKey())) {
+                continue;
+            }
+            if (!jwt.fresherThan(previous)) {
+                continue;
+            }
+            if (bestJwt == null || jwt.fresherThan(bestJwt)) {
+                best = e.getKey();
+                bestJwt = jwt;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * Puts the response's cookies into Burp's cookie jar. The jar watches only the tools
+     * ticked in Burp's settings and never extension traffic, so without this a rotated
+     * refresh cookie is lost and the next keepalive replays a spent one.
+     */
+    private int storeCookies(HttpResponse response, HttpRequest request) {
+        String host = request.httpService() == null ? "" : request.httpService().host();
+        if (host.isEmpty()) {
+            return 0;
+        }
+        List<String> headers = new ArrayList<>();
+        for (HttpHeader h : response.headers()) {
+            if ("Set-Cookie".equalsIgnoreCase(h.name())) {
+                headers.add(h.value());
+            }
+        }
+        int stored = 0;
+        for (SetCookies.Parsed cookie : SetCookies.all(headers, host,
+                request.pathWithoutQuery())) {
+            try {
+                api.http().cookieJar().setCookie(cookie.name, cookie.value, cookie.path,
+                        cookie.domain, cookie.expires);
+                stored++;
+            } catch (RuntimeException e) {
+                api.logging().logToError("JWT Forge could not store cookie "
+                        + cookie.name + ": " + e);
+            }
+        }
+        return stored;
+    }
+
     /** Picks up any token in the response, exactly as the response handler would. */
-    private void learn(HttpResponse response) {
+    private Map<String, Jwt> learn(HttpResponse response) {
         StringBuilder text = new StringBuilder();
         for (HttpHeader h : response.headers()) {
             text.append(h.value()).append('\n');
         }
         text.append(response.bodyToString());
+        Map<String, Jwt> learned = new LinkedHashMap<>();
         for (String raw : Jwt.scan(text.toString())) {
             Jwt jwt = Jwt.parse(raw);
             if (jwt != null) {
-                store.observe(jwt, jwt.identity(config.volatileClaims()), "keepalive response");
+                String identity = jwt.identity(config.volatileClaims());
+                store.observe(jwt, identity, "keepalive response");
+                learned.put(store.resolve(identity), jwt);
             }
         }
+        return learned;
+    }
+
+    private static String describe(long seconds) {
+        if (seconds < 120) {
+            return seconds + "s";
+        }
+        if (seconds < 7200) {
+            return (seconds / 60) + "m";
+        }
+        return (seconds / 3600) + "h " + ((seconds % 3600) / 60) + "m";
     }
 }
