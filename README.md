@@ -21,6 +21,7 @@ BOLA testing turns into a cycle of re-logging-in and re-pasting tokens.
 - [The four tabs](#the-four-tabs)
 - [Role swapping vs shadow replay](#role-swapping-vs-shadow-replay)
 - [How a verdict is reached](#how-a-verdict-is-reached)
+- [Session cookies, not just JWTs](#session-cookies-not-just-jwts)
 - [Keeping a session alive](#keeping-a-session-alive)
 - [What generates traffic](#what-generates-traffic)
 - [Settings reference](#settings-reference)
@@ -62,6 +63,10 @@ kept:    sub  aud  iss  client_id  roles  scope  tenant_id  email  ...   (plus a
 
 Two tokens with the same fingerprint are **the same session at different points in time**.
 Two tokens with different fingerprints are **different sessions**, full stop.
+
+Opaque session cookies cannot be fingerprinted this way, because there is nothing inside
+them to read. They get identity from you instead, once, and are then followed by
+continuity: see [Session cookies, not just JWTs](#session-cookies-not-just-jwts).
 
 That single rule gives you the behaviour you want without configuration:
 
@@ -254,6 +259,54 @@ Only the first four are flagged. **Show flagged only** filters to those.
 
 ---
 
+## Session cookies, not just JWTs
+
+Forge follows opaque session cookies (`JSESSIONID`, `PHPSESSID`, `laravel_session`, a
+bearer-less `sid`) as sessions too, and once bound they behave like any other identity:
+refreshed in place, usable in swap rules, shadow-replayed, kept alive.
+
+The difference is **where identity comes from**, and it matters:
+
+| | JWT | Session cookie |
+|---|---|---|
+| Identity | Read off the claims. Nothing to configure. | **You name it, once.** |
+| Expiry | `exp`, so keepalive counts down to it. | Whatever `Set-Cookie` said, usually nothing. Keepalive runs on an interval. |
+| Rotation | Matched by fingerprint. | Followed by chain of custody. |
+| Leak detection | Markers come from `sub`, `email`, `name`… | **You type the markers in**, or it can only measure similarity. |
+
+`JSESSIONID=9F2A41C8...` says nothing about whose session it is. No amount of cleverness
+extracts a user from it, so Forge does not pretend otherwise: you tell it once, from a
+request you know is logged in as that role.
+
+**Binding one.** Right-click a request in Proxy history →
+**JWT Forge: track cookie as session →** pick the cookie → name the role. That name, with
+the host and the cookie name, *is* the identity, so it survives every rotation of the
+value. JWT cookies are not offered (they are already followed by their claims), and nor
+are values under 8 characters, which are too short to substitute safely.
+
+**How rotation is followed.** A `Set-Cookie` is credited to the session whose value the
+request that earned it was carrying — including a value that session held several
+rotations ago, so a request captured before a rotation is still recognised and refreshed
+rather than left to fail. Where the request carried nothing recognisable, which is what a
+fresh login looks like, the new value is adopted only if **one** session tracks that
+cookie. With two roles in play there is nothing to choose between them, so Forge says so
+in the Activity log instead of guessing — guessing would silently swap your roles over.
+
+**Markers.** Select the row → **Marker values…** → one per line: the user's name, email,
+record id, anything a page renders for them. Without these, a cookie session can only ever
+reach `SAME`, because there is nothing in an opaque value to look for in a response. With
+them, `LEAK` works exactly as it does for a JWT, and values shared with the other role are
+still discounted.
+
+**Keepalive** for a cookie session cannot ask "is there a newer credential?", because
+extending an opaque session usually leaves no trace on the wire. So the test is inverted:
+the keepalive counts as working unless the response **reads as a refusal** — a configured
+status, a 5xx, a redirect to a login, or one of the denial patterns. Those patterns are
+shared with verdict detection, so tuning them on the Access control tab tunes both.
+
+To turn the whole thing off, untick *follow bound session cookies*. It is inert until you
+bind something, so there is nothing to disable if you do not use it.
+
 ## Keeping a session alive
 
 - Forge spots the refresh request itself: whichever request's **response produced a newer
@@ -298,7 +351,8 @@ Worth being precise about, since this runs against live targets.
 
 | Feature | Default | Traffic |
 |---|---|---|
-| Refreshing stale tokens | **on** | None. Modifies requests you already sent. |
+| Refreshing stale tokens and cookies | **on** | None. Modifies requests you already sent. |
+| Following bound session cookies | on, but inert until you bind one | None. |
 | Role swapping | **off** | None. Modifies requests you already sent. |
 | Shadow replay | **off** | 1 extra request per original, per ticked role |
 | No-credentials probe | on | 1 further extra request, only when shadow replay sends |
@@ -361,6 +415,12 @@ Stated plainly, because a tool that overstates itself is worse than no tool.
   token, say), a role swap replaces all of them with the target's one token.
 - Nothing is ever minted or re-signed. If a session's freshest token has expired and
   keepalive cannot revive it, the row shows `EXPIRED` and you log in again.
+- A session cookie is substituted **by value**, so a value under 8 characters is left
+  alone and an app that re-uses a session id verbatim elsewhere in the request would see
+  both copies change. Only values the session is known to have held are ever replaced.
+- Two roles sharing one browser profile cannot be told apart by cookie: bind each from a
+  request you know is logged in as that role, and re-bind after a login that Forge could
+  not attribute.
 
 **Detection**
 
@@ -396,7 +456,7 @@ Stated plainly, because a tool that overstates itself is worse than no tool.
 
 ```bash
 ./build.sh    # fetch the API jar, compile, write jwt-forge.jar
-./test.sh     # 145 self-checks, no Burp required
+./test.sh     # 201 self-checks, no Burp required
 ```
 
 The self-checks cover identity matching and normalisation, cross-session isolation, freshness

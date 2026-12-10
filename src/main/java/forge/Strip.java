@@ -18,26 +18,28 @@ final class Strip {
     }
 
     /**
-     * Removes the Authorization header and any cookie whose value is a JWT.
-     * Returns null when a token still remains somewhere in the request, since the probe
-     * would then be meaningless.
+     * Removes the Authorization header, any cookie whose value is a JWT, and any cookie
+     * being tracked as a session. Returns null when a credential still remains somewhere
+     * in the request, since the probe would then be meaningless.
      */
-    static HttpRequest credentials(HttpRequest request) {
+    static HttpRequest credentials(HttpRequest request, CookieTracker cookies) {
         HttpRequest out = request;
         if (out.hasHeader("Authorization")) {
             out = out.withRemovedHeader("Authorization");
         }
-        String cookies = out.headerValue("Cookie");
-        if (cookies != null && !cookies.isBlank()) {
+        String header = out.headerValue("Cookie");
+        if (header != null && !header.isBlank()) {
             List<String> kept = new ArrayList<>();
-            for (String part : cookies.split(";")) {
+            for (String part : header.split(";")) {
                 String trimmed = part.trim();
                 if (trimmed.isEmpty()) {
                     continue;
                 }
                 int eq = trimmed.indexOf('=');
+                String name = eq > 0 ? trimmed.substring(0, eq) : trimmed;
                 String value = eq > 0 ? trimmed.substring(eq + 1) : trimmed;
-                if (Jwt.parse(value) == null) {
+                boolean tracked = cookies != null && cookies.trackedNames().contains(name);
+                if (Jwt.parse(value) == null && !tracked) {
                     kept.add(trimmed);
                 }
             }
@@ -45,6 +47,8 @@ final class Strip {
                     ? out.withRemovedHeader("Cookie")
                     : out.withUpdatedHeader("Cookie", String.join("; ", kept));
         }
-        return Jwt.scan(Rewriter.harvestable(out)).isEmpty() ? out : null;
+        boolean tokenLeft = !Jwt.scan(Rewriter.harvestable(out)).isEmpty();
+        boolean cookieLeft = cookies != null && !cookies.inRequest(out).isEmpty();
+        return tokenLeft || cookieLeft ? null : out;
     }
 }

@@ -4,9 +4,8 @@ import burp.api.montoya.core.ToolType;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
-import java.util.Set;
 import java.util.LinkedHashMap;
-import java.util.Map;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -53,11 +52,12 @@ public final class SelfTest {
         store.observe(victim, victim.identity(vol), "test");
         nul("nothing fresher known yet", store.fresherThan(t1.identity(vol), t1));
         store.observe(t2, t2.identity(vol), "test");
-        Jwt got = store.fresherThan(t1.identity(vol), t1);
-        eq("stale token is offered the refreshed one", t2.raw, got == null ? "null" : got.raw);
+        Credential got = store.fresherThan(t1.identity(vol), t1);
+        eq("stale token is offered the refreshed one", t2.raw, got == null ? "null" : got.raw());
         nul("victim token is never offered the attacker's", store.fresherThan(victim.identity(vol), victim));
         store.observe(t1, t1.identity(vol), "test");
-        eq("an old sighting does not regress the store", t2.raw, store.get(t1.identity(vol)).jwt.raw);
+        eq("an old sighting does not regress the store", t2.raw,
+                store.get(t1.identity(vol)).credential.raw());
         store.get(t1.identity(vol)).pinned = true;
         nul("a pinned identity is left alone", store.fresherThan(t1.identity(vol), t1));
 
@@ -109,6 +109,7 @@ public final class SelfTest {
         cookies();
         setCookies();
         reissue();
+        cookieSessions();
         markers();
         similarity();
         detection();
@@ -539,10 +540,168 @@ public final class SelfTest {
         store.adopt(oldId, newId);
         eq("the old fingerprint now resolves to the re-issue", newId, store.resolve(oldId));
         eq("a request holding the old token is refreshed to the new one",
-                refreshed.raw, store.fresherThan(oldId, login).raw);
+                refreshed.raw, store.fresherThan(oldId, login).raw());
         yes("keepalive carries across", store.get(oldId).keepAlive);
         eq("so does the operator's name for it", "alice", store.get(oldId).name());
         eq("the two entries have become one", "1", String.valueOf(store.size()));
+    }
+
+    /** Following opaque session cookies as sessions. */
+    private static void cookieSessions() {
+        System.out.println("\n-- cookie sessions --");
+
+        SessionCookie clerk = new SessionCookie("app.target.tld", "JSESSIONID",
+                "A1B2C3D4E5F6A7B8", "clerk", null);
+        SessionCookie supervisor = new SessionCookie("app.target.tld", "JSESSIONID",
+                "99887766554433221", "supervisor", null);
+
+        not("two roles on the same host and cookie are different identities",
+                clerk.identity(), supervisor.identity());
+        eq("the identity does not contain the value, so it survives rotation",
+                clerk.identity(), clerk.withValue("ZZZZZZZZZZZZ", null).identity());
+        eq("the owner's name is part of the identity",
+                "cookie|app.target.tld|JSESSIONID|clerk", clerk.identity());
+        eq("the cookie renders as a pair", "JSESSIONID=A1B2C3D4E5F6A7B8", clerk.pair());
+        nul("an opaque value admits no issue time", clerk.issuedAt());
+        nul("nor an expiry, unless Set-Cookie said", clerk.expiresAt());
+
+        // Rotation: a value the server has just set always wins, even if its expiry is
+        // shorter than the one it replaces. Ordering on expiry would refuse that.
+        SessionCookie rotated = clerk.withValue("NEWVALUE12345678", 1000L);
+        yes("a rotated value is fresher", rotated.fresherThan(clerk));
+        no("and the old one is not fresher than it", clerk.fresherThan(rotated));
+        no("the same value again is not a rotation", clerk.withValue(clerk.value, null)
+                .fresherThan(clerk));
+        SessionCookie shorterExpiry = rotated.withValue("THIRDVALUE123456", 10L);
+        yes("a rotation that shortens the expiry is still accepted",
+                shorterExpiry.fresherThan(rotated));
+
+        // Markers are typed in by the operator, because the credential names nobody.
+        yes("an opaque cookie offers no markers of its own", Markers.of(clerk).isEmpty());
+        clerk.addMarkers(Set.of("alice.hughes@target.tld", "Alice Hughes", "a"));
+        Set<String> markers = Markers.of(clerk);
+        yes("a typed-in email is usable", markers.contains("alice.hughes@target.tld"));
+        yes("so is its local part", markers.contains("alice.hughes"));
+        yes("a display name is usable", markers.contains("Alice Hughes"));
+        no("a one-character value is refused, as it would match anything",
+                markers.contains("a"));
+        supervisor.addMarkers(Set.of("Alice Hughes", "super.visor@target.tld"));
+        Set<String> only = Markers.distinctive(clerk, supervisor);
+        no("a value both roles share is not distinctive", only.contains("Alice Hughes"));
+        yes("one only the subject has is", only.contains("alice.hughes@target.tld"));
+
+        // Cookie header parsing.
+        Map<String, String> carried = CookieTracker.parse(
+                "JSESSIONID=A1B2C3D4E5F6A7B8; theme=dark; csrf=xyz");
+        eq("the session cookie is read", "A1B2C3D4E5F6A7B8", carried.get("JSESSIONID"));
+        eq("every cookie is read", "3", String.valueOf(carried.size()));
+        eq("a value containing = survives", "a=b",
+                CookieTracker.parse("x=a=b").get("x"));
+        yes("an empty header parses to nothing", CookieTracker.parse("").isEmpty());
+        yes("a null header parses to nothing", CookieTracker.parse(null).isEmpty());
+
+        // Chain of custody: whoever was carrying the old value earned the new one.
+        TokenStore.Entry clerkRow = new TokenStore.Entry(clerk.identity(), clerk);
+        TokenStore.Entry supervisorRow = new TokenStore.Entry(supervisor.identity(), supervisor);
+        List<TokenStore.Entry> both = List.of(clerkRow, supervisorRow);
+        eq("a rotation is credited to the session that was carrying the old value",
+                clerk.identity(), CookieTracker.creditTo(both, clerk.value).identity);
+        eq("and the other role's rotation goes to the other role",
+                supervisor.identity(), CookieTracker.creditTo(both, supervisor.value).identity);
+        nul("with two roles in play and no value to go on, nothing is guessed",
+                CookieTracker.creditTo(both, null));
+        nul("an unrecognised value is not credited either",
+                CookieTracker.creditTo(both, "SOMEONEELSESVALUE"));
+        eq("but a single tracked session claims a login it cannot have been carrying",
+                clerk.identity(), CookieTracker.creditTo(List.of(clerkRow), null).identity);
+        nul("no candidates means nothing to credit",
+                CookieTracker.creditTo(List.of(), clerk.value));
+
+        // Substitution: refreshing in place.
+        TokenStore.Entry movedOn = new TokenStore.Entry(clerk.identity(),
+                clerk.withValue("ROTATEDVALUE0001", null));
+        Map<String, String> refresh = CookieTracker.swapsFor(carried, "app.target.tld",
+                List.of(movedOn), null);
+        eq("a stale cookie is brought up to the session's current value",
+                "ROTATEDVALUE0001", refresh.get("A1B2C3D4E5F6A7B8"));
+        eq("and nothing else is touched", "1", String.valueOf(refresh.size()));
+        yes("a cookie already current is left alone", CookieTracker.swapsFor(carried,
+                "app.target.tld", List.of(clerkRow), null).isEmpty());
+        yes("a different host is left alone", CookieTracker.swapsFor(carried,
+                "other.target.tld", List.of(movedOn), null).isEmpty());
+
+        // A value we do not recognise is never refreshed: it belongs to somebody we are
+        // not tracking, and replacing it would hijack a session by accident.
+        Map<String, String> stranger = CookieTracker.parse("JSESSIONID=STRANGERVALUE999");
+        yes("an unknown value is not refreshed",
+                CookieTracker.swapsFor(stranger, "app.target.tld", List.of(movedOn), null)
+                        .isEmpty());
+
+        // Substitution: sending as another role.
+        Map<String, String> as = CookieTracker.swapsFor(carried, "app.target.tld", both, supervisor);
+        eq("the subject's cookie is replaced with the other role's",
+                supervisor.value, as.get(clerk.value));
+        yes("sending as a role whose cookie is already there changes nothing",
+                CookieTracker.swapsFor(CookieTracker.parse("JSESSIONID=" + supervisor.value),
+                        "app.target.tld", both, supervisor).isEmpty());
+
+        // Short values are never substituted in either direction.
+        SessionCookie tiny = new SessionCookie("app.target.tld", "s", "abc", "tiny", null);
+        TokenStore.Entry tinyRow = new TokenStore.Entry(tiny.identity(),
+                tiny.withValue("xyz", null));
+        yes("a value too short to be distinctive is not substituted",
+                CookieTracker.swapsFor(CookieTracker.parse("s=abc"), "app.target.tld",
+                        List.of(tinyRow), null).isEmpty());
+        yes("nor is a long one replaced by a short one", CookieTracker.swapsFor(
+                carried, "app.target.tld", List.of(clerkRow), tiny).isEmpty());
+
+        // Value history: a request captured before a rotation is still this session's.
+        SessionCookie third = rotated.withValue("THIRDVALUE123456", null);
+        yes("the session still recognises the value it was bound with",
+                third.knew(clerk.value));
+        yes("and the one in between", third.knew(rotated.value));
+        yes("and its current one", third.knew(third.value));
+        no("but not a stranger's", third.knew("STRANGERVALUE999"));
+        no("and not null", third.knew(null));
+        eq("the current value is not also listed as spent", "2",
+                String.valueOf(third.previousValues().size()));
+        SessionCookie reused = third.withValue(clerk.value, null);
+        no("a value rotated back into use is no longer listed as spent",
+                reused.previousValues().contains(clerk.value));
+        yes("while the ones it replaced still are",
+                reused.previousValues().containsAll(Set.of(rotated.value, third.value)));
+
+        TokenStore.Entry afterTwo = new TokenStore.Entry(third.identity(), third);
+        eq("a request still carrying the original value is brought right up to date",
+                third.value, CookieTracker.swapsFor(carried, "app.target.tld",
+                        List.of(afterTwo), null).get(clerk.value));
+        eq("a rotation is credited through a value held two rotations ago",
+                third.identity(), CookieTracker.creditTo(List.of(afterTwo), clerk.value)
+                        .identity);
+
+        // Freshness must be antisymmetric, or a re-sighting of a spent value could push
+        // the live one out of the store. Wall-clock milliseconds are too coarse for that.
+        SessionCookie a = new SessionCookie("h.target.tld", "s", "VALUE-ONE-LONG", "r", null);
+        SessionCookie b = a.withValue("VALUE-TWO-LONG", null);
+        yes("the later value is fresher", b.fresherThan(a));
+        no("and the earlier one is not, even in the same millisecond", a.fresherThan(b));
+
+        // The store treats a cookie session like any other identity.
+        TokenStore store = new TokenStore();
+        store.observe(clerk, clerk.identity(), "bound by hand");
+        store.observe(supervisor, supervisor.identity(), "bound by hand");
+        eq("both roles are stored separately", "2", String.valueOf(store.size()));
+        store.observe(rotated, clerk.identity(), "Set-Cookie");
+        eq("a rotation replaces the value in place", rotated.value,
+                store.freshest(clerk.identity()).raw());
+        eq("and does not disturb the other role", supervisor.value,
+                store.freshest(supervisor.identity()).raw());
+        eq("the row is still one session", "2", String.valueOf(store.size()));
+        eq("the session keeps its name through rotation", "clerk",
+                store.get(clerk.identity()).cookie().owner);
+        nul("a cookie session has no claims to show", store.get(clerk.identity()).jwt());
+        eq("its kind is reported for the table", "cookie",
+                store.get(clerk.identity()).credential.kind());
     }
 
     private static void eq(String what, String expected, String actual) {

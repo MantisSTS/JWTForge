@@ -189,6 +189,23 @@ final class Detector {
         return new Assessment(Verdict.SAME_STATUS, similarity, reasons, leaked);
     }
 
+    /**
+     * Whether some text reads as a refusal: a login page, a session-expired notice, an
+     * access-denied message. Shares the configured patterns with verdict detection, so
+     * tuning them tunes both.
+     */
+    boolean looksLikeDenial(String text) {
+        if (text == null || text.isEmpty()) {
+            return false;
+        }
+        for (Pattern pattern : config.enforcementPatterns()) {
+            if (pattern.matcher(text).find()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** The first enforcement pattern the response matches, or null. */
     private String enforcementSignal(Sample replay) {
         for (Pattern pattern : config.enforcementPatterns()) {

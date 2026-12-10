@@ -92,6 +92,7 @@ final class Replayer {
     private final MontoyaApi api;
     private final Config config;
     private final TokenStore store;
+    private final CookieTracker cookies;
     private final ForgeTab tab;
     private final Detector detector;
 
@@ -103,10 +104,12 @@ final class Replayer {
     private volatile boolean running;
     private volatile Runnable onChange = () -> { };
 
-    Replayer(MontoyaApi api, Config config, TokenStore store, ForgeTab tab) {
+    Replayer(MontoyaApi api, Config config, TokenStore store, CookieTracker cookies,
+            ForgeTab tab) {
         this.api = api;
         this.config = config;
         this.store = store;
+        this.cookies = cookies;
         this.tab = tab;
         this.detector = new Detector(config);
     }
@@ -189,7 +192,8 @@ final class Replayer {
             if (subject != null && attacker.identity.equals(subject.identity)) {
                 continue;
             }
-            if (!Freshen.wouldChange(request, attacker.identity, config.volatileClaims())) {
+            if (!Freshen.wouldChange(request, attacker.identity, cookies,
+                    config.volatileClaims())) {
                 continue; // the request already is this identity's own
             }
             String signature = signature(request, attacker.identity,
@@ -227,6 +231,20 @@ final class Replayer {
      */
     private TokenStore.Entry subjectOf(HttpRequest request) {
         TokenStore.Entry fallback = null;
+        // A tracked session cookie identifies the session as well as a token does, and
+        // takes precedence when the operator has marked it as the one under test.
+        for (String identity : cookies.inRequest(request).values()) {
+            TokenStore.Entry entry = store.get(identity);
+            if (entry == null) {
+                continue;
+            }
+            if (entry.testSubject) {
+                return entry;
+            }
+            if (fallback == null) {
+                fallback = entry;
+            }
+        }
         for (String raw : Jwt.scan(Rewriter.harvestable(request))) {
             Jwt jwt = Jwt.parse(raw);
             if (jwt == null) {
@@ -282,7 +300,7 @@ final class Replayer {
 
     private void run(Job job) {
         HttpRequest replayRequest = Freshen
-                .sentAs(job.request, job.attacker, config.volatileClaims())
+                .sentAs(job.request, job.attacker, cookies, config.volatileClaims())
                 .withAddedHeader(Config.BYPASS_HEADER, "off");
         HttpRequestResponse replayed = send(replayRequest);
         Detector.Sample replay = sample(replayed);
@@ -290,7 +308,7 @@ final class Replayer {
         HttpRequestResponse unauthenticated = null;
         Detector.Sample unauth = null;
         if (config.probeUnauthenticated) {
-            HttpRequest stripped = Strip.credentials(job.request);
+            HttpRequest stripped = Strip.credentials(job.request, cookies);
             if (stripped != null) {
                 unauthenticated = send(stripped.withAddedHeader(Config.BYPASS_HEADER, "off"));
                 unauth = sample(unauthenticated);
@@ -298,9 +316,10 @@ final class Replayer {
         }
 
         Set<String> subjectMarkers = job.subject == null ? Set.of()
-                : Markers.distinctive(job.subject.jwt, job.attacker.jwt);
-        Set<String> attackerMarkers = job.subject == null ? Markers.of(job.attacker.jwt)
-                : Markers.distinctive(job.attacker.jwt, job.subject.jwt);
+                : Markers.distinctive(job.subject.credential, job.attacker.credential);
+        Set<String> attackerMarkers = job.subject == null
+                ? Markers.of(job.attacker.credential)
+                : Markers.distinctive(job.attacker.credential, job.subject.credential);
 
         Detector.Assessment assessment = detector.judge(job.original, replay, unauth,
                 subjectMarkers, attackerMarkers);

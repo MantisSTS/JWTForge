@@ -14,7 +14,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /** A JWT seen on the wire, plus the identity it represents. */
-final class Jwt {
+final class Jwt implements Credential {
 
     /**
      * A JWT header always starts with '{"' once decoded, which is "eyJ" in base64url,
@@ -107,7 +107,8 @@ final class Jwt {
     }
 
     /** A short human label for the UI, built from whichever naming claims exist. */
-    String label() {
+    @Override
+    public String label() {
         String[] preferred = {"sub", "preferred_username", "username", "email", "user_id",
                 "uid", "name", "client_id", "azp", "upn", "unique_name", "oid"};
         Map<String, String> bits = new LinkedHashMap<>();
@@ -197,7 +198,8 @@ final class Jwt {
     }
 
     /** Roles/scopes, for spotting at a glance that a token is the privileged one. */
-    String roles() {
+    @Override
+    public String roles() {
         String[] keys = {"scope", "scp", "roles", "role", "realm_access", "authorities",
                 "permissions", "groups", "is_admin", "admin"};
         for (String k : keys) {
@@ -209,34 +211,37 @@ final class Jwt {
         return "";
     }
 
-    boolean isExpired(long skewSeconds) {
-        return exp != null && exp * 1000L < System.currentTimeMillis() - skewSeconds * 1000L;
-    }
 
     /** Seconds until exp, or null when the token carries no expiry. */
-    Long secondsLeft() {
-        return exp == null ? null : exp - System.currentTimeMillis() / 1000L;
+    @Override
+    public String raw() {
+        return raw;
+    }
+
+    @Override
+    public String kind() {
+        return "JWT";
+    }
+
+    @Override
+    public Long issuedAt() {
+        return iat;
+    }
+
+    @Override
+    public Long expiresAt() {
+        return exp;
+    }
+
+    @Override
+    public long firstSeenMs() {
+        return firstSeenMs;
     }
 
     /**
      * True when this token is a later issue of the same identity than {@code other}.
      * iat decides it when both carry one, then exp, then order of arrival.
      */
-    boolean fresherThan(Jwt other) {
-        if (other == null) {
-            return true;
-        }
-        if (raw.equals(other.raw)) {
-            return false;
-        }
-        if (iat != null && other.iat != null && !iat.equals(other.iat)) {
-            return iat > other.iat;
-        }
-        if (exp != null && other.exp != null && !exp.equals(other.exp)) {
-            return exp > other.exp;
-        }
-        return firstSeenMs > other.firstSeenMs;
-    }
 
     static String trim(String s, int max) {
         if (s == null) {

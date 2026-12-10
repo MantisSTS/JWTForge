@@ -9,6 +9,7 @@ import javax.swing.BoxLayout;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
 import javax.swing.JLabel;
+import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.JSplitPane;
@@ -68,6 +69,7 @@ final class ForgeTab extends JPanel {
     private String shownIdentity;
     private Object shownRefreshRequest;
     private Replayer replayer;
+    private CookieTracker cookies;
 
     ForgeTab(MontoyaApi api, Config config, TokenStore store) {
         super(new BorderLayout(0, 4));
@@ -100,6 +102,10 @@ final class ForgeTab extends JPanel {
         api.userInterface().applyThemeToComponent(this);
     }
 
+    void wire(CookieTracker cookies) {
+        this.cookies = cookies;
+    }
+
     void wire(Replayer replayer) {
         this.replayer = replayer;
         replayPanel.wire(replayer);
@@ -108,6 +114,10 @@ final class ForgeTab extends JPanel {
 
     void showReplayTab() {
         SwingUtilities.invokeLater(() -> tabs.setSelectedIndex(2));
+    }
+
+    void showIdentitiesTab() {
+        SwingUtilities.invokeLater(() -> tabs.setSelectedIndex(0));
     }
 
     void log(String line) {
@@ -316,6 +326,13 @@ final class ForgeTab extends JPanel {
         });
         row3.add(lead);
         row3.add(new JLabel("seconds left"));
+        JCheckBox track = check("follow bound session cookies", config.trackCookies, v -> {
+            config.trackCookies = v;
+            config.save();
+        });
+        track.setToolTipText("Opaque session cookies you have bound with 'JWT Forge: track "
+                + "cookie as session'. Nothing is followed until you bind one.");
+        row3.add(track);
         JCheckBox jar = check("take cookies from Burp's cookie jar",
                 config.keepAliveUseCookieJar, v -> {
                     config.keepAliveUseCookieJar = v;
@@ -345,9 +362,13 @@ final class ForgeTab extends JPanel {
 
     private JPanel actions() {
         JPanel p = row();
-        p.add(button("Copy freshest token", () -> selected(e -> copy(e.jwt.raw))));
-        p.add(button("Copy Authorization header",
-                () -> selected(e -> copy("Authorization: Bearer " + e.jwt.raw))));
+        p.add(button("Copy freshest value", () -> selected(e -> copy(e.credential.raw()))));
+        p.add(button("Copy header", () -> selected(e -> {
+            SessionCookie cookie = e.cookie();
+            copy(cookie != null ? "Cookie: " + cookie.pair()
+                    : "Authorization: Bearer " + e.credential.raw());
+        })));
+        p.add(button("Marker values...", () -> selected(this::editMarkers)));
         p.add(button("Send keepalive now", () -> selected(e -> {
             if (e.refreshRequest == null) {
                 log("no keepalive request known for " + e.name() + ": right-click the login or "
@@ -370,6 +391,49 @@ final class ForgeTab extends JPanel {
         return p;
     }
 
+    /**
+     * Lets the operator type the values that identify a session whose credential carries
+     * no claims. Without them, leak detection on an opaque cookie session can only
+     * compare similarity, and a response full of somebody else's data looks like a match.
+     */
+    private void editMarkers(TokenStore.Entry entry) {
+        SessionCookie cookie = entry.cookie();
+        if (cookie == null) {
+            log(entry.name() + " is a JWT session: its identifying values come from its own "
+                    + "claims, so there is nothing to type in here.");
+            return;
+        }
+        JTextArea area = new JTextArea(String.join("\n", cookie.markers()), 8, 40);
+        area.setLineWrap(true);
+        JPanel panel = new JPanel(new BorderLayout(8, 8));
+        panel.add(new JLabel("<html>One value per line: this user's name, email, record id, "
+                + "anything a page would render for them.<br>An opaque cookie says nothing "
+                + "about who it belongs to, so these are what make a leak<br>provable rather "
+                + "than merely similar. Values shared with the other role are ignored."
+                + "</html>"), BorderLayout.NORTH);
+        panel.add(new JScrollPane(area), BorderLayout.CENTER);
+
+        int choice = JOptionPane.showConfirmDialog(this, panel,
+                "Identifying values for " + entry.name(), JOptionPane.OK_CANCEL_OPTION,
+                JOptionPane.PLAIN_MESSAGE);
+        if (choice != JOptionPane.OK_OPTION) {
+            return;
+        }
+        Set<String> values = new java.util.LinkedHashSet<>();
+        for (String line : area.getText().split("\n")) {
+            if (!line.isBlank()) {
+                values.add(line.trim());
+            }
+        }
+        cookie.clearMarkers();
+        cookie.addMarkers(values);
+        log(values.isEmpty()
+                ? "cleared the identifying values for " + entry.name()
+                        + ": leak detection for this session is back to similarity only"
+                : "identifying values for " + entry.name() + ": " + String.join(", ", values));
+        dirty.set(true);
+    }
+
     private void selected(java.util.function.Consumer<TokenStore.Entry> action) {
         int r = table.getSelectedRow();
         if (r < 0 || r >= model.rows.size()) {
@@ -385,19 +449,31 @@ final class ForgeTab extends JPanel {
     }
 
     private void showDetail(TokenStore.Entry entry) {
-        Jwt jwt = entry.jwt;
+        Credential credential = entry.credential;
+        Jwt jwt = entry.jwt();
+        SessionCookie cookie = entry.cookie();
         Set<String> volatileClaims = config.volatileClaims();
 
         StringBuilder sb = new StringBuilder();
         line(sb, "role name", entry.name()
                 + (entry.alias == null || entry.alias.isBlank()
                 ? "   (edit the Role column to name it)" : ""));
-        line(sb, "algorithm", jwt.alg
-                + (jwt.header.get("kid") == null ? "" : "   kid " + jwt.header.get("kid")));
-        line(sb, "issued", stamp(jwt.iat));
-        line(sb, "not before", stamp(jwt.nbf));
-        Long left = jwt.secondsLeft();
-        line(sb, "expires", stamp(jwt.exp) + (left == null ? ""
+        if (jwt != null) {
+            line(sb, "algorithm", jwt.alg
+                    + (jwt.header.get("kid") == null ? "" : "   kid " + jwt.header.get("kid")));
+            line(sb, "issued", stamp(jwt.iat));
+            line(sb, "not before", stamp(jwt.nbf));
+        } else if (cookie != null) {
+            line(sb, "credential", "opaque session cookie");
+            line(sb, "cookie", cookie.name + " on " + cookie.host);
+            line(sb, "bound as", cookie.owner);
+        }
+        Long left = credential.secondsLeft();
+        Long expiresAt = credential.expiresAt();
+        line(sb, "expires", (expiresAt == null
+                ? (jwt == null ? "not stated by Set-Cookie: an idle timeout cannot be seen "
+                        + "from outside, so keepalive runs on a fixed interval" : "no expiry")
+                : stamp(expiresAt)) + (left == null ? ""
                 : left >= 0 ? "   (" + left + "s left)" : "   (EXPIRED " + (-left) + "s ago)"));
         line(sb, "last seen in", entry.source);
         line(sb, "counters", "seen " + entry.seen.get() + "   refreshed "
@@ -411,9 +487,13 @@ final class ForgeTab extends JPanel {
                 : entry.testSubject ? "session under test"
                 : entry.replayAs ? "the other role: requests are replayed as this" : "none";
         line(sb, "access control test", testRole);
-        Set<String> markers = Markers.of(jwt);
+        Set<String> markers = Markers.of(credential);
         line(sb, "identifying values", markers.isEmpty()
-                ? "none - a leak could not be detected from response content for this identity"
+                ? (cookie != null
+                    ? "none - an opaque cookie names nobody, so use 'Marker values...' to say "
+                            + "what identifies this user, or a leak can only look similar"
+                    : "none - a leak could not be detected from response content for this "
+                            + "identity")
                 : String.join(", ", markers));
 
         sb.append('\n');
@@ -426,6 +506,18 @@ final class ForgeTab extends JPanel {
         setIfChanged(detail, sb.toString());
 
         StringBuilder claims = new StringBuilder();
+        if (jwt == null) {
+            claims.append("This session is followed by an opaque cookie, which has no claims "
+                    + "to read.\n\nIts identity is the host, the cookie name and the name you "
+                    + "gave it, so it survives\nevery rotation of the value. A new value is "
+                    + "credited to this session when the request\nthat earned it was carrying "
+                    + "the value we already held.\n\n");
+            claims.append("identity key\n  ").append(entry.identity).append('\n');
+            setIfChanged(claimsText, claims.toString());
+            setIfChanged(tokenText, cookie == null ? "" : cookie.pair());
+            showKeepalivePane(entry);
+            return;
+        }
         claims.append("These claims define the identity. A token matching all of them is "
                 + "treated as the same session.\n\n");
         Map<String, Object> sorted = new TreeMap<>(jwt.claims);
@@ -447,9 +539,15 @@ final class ForgeTab extends JPanel {
 
         setIfChanged(tokenText, jwt.raw);
 
-        // The pane is rebuilt once a second for the countdowns, so the message editor is
-        // only refilled when it would actually show something different: otherwise it would
-        // reset the reader's scroll position and search every tick.
+        showKeepalivePane(entry);
+    }
+
+    /**
+     * Fills the keepalive request editor. The detail pane is rebuilt once a second for the
+     * countdowns, so the editor is only refilled when it would show something different:
+     * otherwise it would reset the reader's scroll position and search every tick.
+     */
+    private void showKeepalivePane(TokenStore.Entry entry) {
         boolean sameEntry = entry.identity.equals(shownIdentity);
         if (!sameEntry || shownRefreshRequest != entry.refreshRequest) {
             shownIdentity = entry.identity;
@@ -457,7 +555,7 @@ final class ForgeTab extends JPanel {
             if (entry.refreshRequest == null) {
                 keepalivePair.clear("No refresh request has been detected for this identity "
                         + "yet.\n\nForge nominates the request whose response produced a newer "
-                        + "token. If it has not seen one, right-click the login or refresh "
+                        + "credential. If it has not seen one, right-click the login or refresh "
                         + "request in Proxy history and choose 'JWT Forge: use as keepalive "
                         + "request for'.");
             } else {
@@ -513,7 +611,7 @@ final class ForgeTab extends JPanel {
     /** Table of identities, newest sighting first. */
     private final class Model extends AbstractTableModel {
 
-        private final String[] columns = {"Role", "Identity", "Roles / scope", "alg", "Expires in",
+        private final String[] columns = {"Role", "Identity", "Roles / scope", "alg / kind", "Expires in",
                 "Keepalive", "Keepalive via", "Keepalive status", "Test", "Replay as", "Pinned",
                 "Seen", "Refreshed", "Swapped", "Last source"};
         private List<TokenStore.Entry> rows = new ArrayList<>();
@@ -622,16 +720,17 @@ final class ForgeTab extends JPanel {
                 return "";
             }
             TokenStore.Entry e = rows.get(r);
-            Jwt jwt = e.jwt;
+            Credential credential = e.credential;
+            Jwt jwt = e.jwt();
             switch (c) {
                 case 0: return e.alias == null ? "" : e.alias;
-                case 1: return jwt.label();
-                case 2: return jwt.roles();
-                case 3: return jwt.alg;
+                case 1: return credential.label();
+                case 2: return credential.roles();
+                case 3: return jwt != null ? jwt.alg : credential.kind();
                 case 4: {
-                    Long left = jwt.secondsLeft();
+                    Long left = credential.secondsLeft();
                     if (left == null) {
-                        return "no expiry";
+                        return jwt == null ? "unknown" : "no expiry";
                     }
                     return left >= 0 ? left + "s" : "EXPIRED";
                 }

@@ -72,6 +72,12 @@ final class Config {
     private volatile Set<Integer> enforcedStatuses = new LinkedHashSet<>(Arrays.asList(401, 403));
     private volatile List<Pattern> enforcementPatterns = compile(DEFAULT_ENFORCEMENT);
 
+    /**
+     * Follow opaque session cookies the operator has bound. Inert until one is bound,
+     * so this is on by default.
+     */
+    volatile boolean trackCookies = true;
+
     // Keepalive
     volatile int keepAliveLeadSeconds = 60;
     volatile int keepAliveMinGapSeconds = 20;
@@ -296,6 +302,7 @@ final class Config {
         prefs.setInteger("nearThresholdPct", (int) Math.round(nearThreshold * 100));
         prefs.setString("enforcedStatuses", enforcedStatusesText());
         prefs.setString("enforcementPatterns", enforcementPatternsText());
+        prefs.setBoolean("trackCookies", trackCookies);
         prefs.setBoolean("keepAliveUseCookieJar", keepAliveUseCookieJar);
         prefs.setBoolean("keepAliveStoreCookies", keepAliveStoreCookies);
         prefs.setBoolean("keepAliveFollowReissue", keepAliveFollowReissue);
@@ -341,6 +348,7 @@ final class Config {
                 enforcementPatterns = compile(DEFAULT_ENFORCEMENT);
             }
         }
+        trackCookies = bool("trackCookies", trackCookies);
         keepAliveUseCookieJar = bool("keepAliveUseCookieJar", keepAliveUseCookieJar);
         keepAliveStoreCookies = bool("keepAliveStoreCookies", keepAliveStoreCookies);
         keepAliveFollowReissue = bool("keepAliveFollowReissue", keepAliveFollowReissue);

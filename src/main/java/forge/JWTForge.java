@@ -14,6 +14,7 @@ import burp.api.montoya.http.message.HttpHeader;
 import burp.api.montoya.http.message.requests.HttpRequest;
 
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
@@ -33,11 +34,12 @@ import java.util.TreeSet;
 public class JWTForge implements BurpExtension {
 
     static final String NAME = "JWT Forge";
-    static final String VERSION = "1.2";
+    static final String VERSION = "1.3";
 
     private MontoyaApi api;
     private Config config;
     private TokenStore store;
+    private CookieTracker cookies;
     private ForgeTab tab;
     private Replayer replayer;
     private SessionKeeper keeper;
@@ -51,14 +53,16 @@ public class JWTForge implements BurpExtension {
         api.extension().setName(NAME + " v" + VERSION);
 
         this.tab = new ForgeTab(api, config, store);
-        this.replayer = new Replayer(api, config, store, tab);
-        this.keeper = new SessionKeeper(api, config, store, tab);
+        this.cookies = new CookieTracker(store, config, tab::log);
+        tab.wire(cookies);
+        this.replayer = new Replayer(api, config, store, cookies, tab);
+        this.keeper = new SessionKeeper(api, config, store, cookies, tab);
         tab.wire(replayer);
 
         api.userInterface().registerSuiteTab(NAME, tab);
         api.http().registerHttpHandler(new Handler());
         api.userInterface().registerContextMenuItemsProvider(
-                new Menu(api, config, store, replayer, tab));
+                new Menu(api, config, store, cookies, replayer, tab));
 
         replayer.start();
         keeper.start();
@@ -111,7 +115,9 @@ public class JWTForge implements BurpExtension {
         }
 
         Set<String> raws = Jwt.scan(Rewriter.harvestable(request));
-        if (raws.isEmpty()) {
+        // value on the wire -> identity, for each tracked session cookie this request holds
+        Map<String, String> cookieIdentities = cookies.inRequest(request);
+        if (raws.isEmpty() && cookieIdentities.isEmpty()) {
             return RequestToBeSentAction.continueWith(base);
         }
 
@@ -128,7 +134,7 @@ public class JWTForge implements BurpExtension {
             tokens.put(raw, jwt);
             identities.put(raw, jwt.identity(volatileClaims));
         }
-        if (tokens.isEmpty()) {
+        if (tokens.isEmpty() && cookieIdentities.isEmpty()) {
             return RequestToBeSentAction.continueWith(base);
         }
 
@@ -138,6 +144,17 @@ public class JWTForge implements BurpExtension {
                 if (store.observe(e.getValue(), identity, tool.toolName() + " request")) {
                     tab.log("learned " + e.getValue().label() + "  (" + tool.toolName()
                             + " request, " + ttl(e.getValue()) + ")");
+                }
+            }
+        }
+
+        if (config.learnsFrom(tool)) {
+            for (String identity : cookieIdentities.values()) {
+                TokenStore.Entry entry = store.get(identity);
+                if (entry != null && entry.credential != null) {
+                    // The value has not changed, so this only records that the session is
+                    // still in use: it is what drives Seen and Last source in the table.
+                    store.observe(entry.credential, identity, tool.toolName() + " request");
                 }
             }
         }
@@ -161,22 +178,57 @@ public class JWTForge implements BurpExtension {
                 if (!config.rewritesIn(tool)) {
                     continue;
                 }
-                Jwt fresher = store.fresherThan(own, jwt);
+                Credential fresher = store.fresherThan(own, jwt);
                 if (fresher != null) {
-                    swaps.put(raw, fresher.raw);
+                    swaps.put(raw, fresher.raw());
                     store.countSwap(own);
                     refreshedNames.add(store.name(own));
                 }
             } else {
-                Jwt replacement = store.freshest(target);
-                if (replacement != null && !replacement.raw.equals(raw)) {
-                    swaps.put(raw, replacement.raw);
+                Credential replacement = store.freshest(target);
+                if (replacement != null && !replacement.raw().equals(raw)) {
+                    swaps.put(raw, replacement.raw());
                     store.countSwap(target);
                     rule.used++;
                     swappedNames.add(store.name(target));
                 }
             }
         }
+        if (!cookieIdentities.isEmpty()) {
+            // A rule beats a refresh, as it does for tokens, so role swapping is worked
+            // out first and an in-place refresh only fills in what it did not touch.
+            Map<String, String> ruled = new LinkedHashMap<>();
+            for (String own : new LinkedHashSet<>(cookieIdentities.values())) {
+                SwapRule rule = config.matchingRule(own, tool);
+                if (rule == null) {
+                    continue;
+                }
+                Map<String, String> asOther = cookies.swaps(request, rule.to);
+                if (asOther.isEmpty()) {
+                    continue;
+                }
+                ruled.putAll(asOther);
+                rule.used++;
+                store.countSwap(rule.to);
+                swappedNames.add(store.name(rule.to));
+            }
+            swaps.putAll(ruled);
+
+            if (config.rewritesIn(tool)) {
+                for (Map.Entry<String, String> e : cookies.swaps(request, null).entrySet()) {
+                    if (ruled.containsKey(e.getKey())) {
+                        continue;
+                    }
+                    swaps.put(e.getKey(), e.getValue());
+                    String own = cookieIdentities.get(e.getKey());
+                    if (own != null) {
+                        store.countSwap(own);
+                        refreshedNames.add(store.name(own));
+                    }
+                }
+            }
+        }
+
         if (swaps.isEmpty()) {
             return RequestToBeSentAction.continueWith(base);
         }
@@ -242,6 +294,10 @@ public class JWTForge implements BurpExtension {
                     }
                 }
             }
+        }
+
+        if (config.enabled && inScope) {
+            cookies.observeResponse(initiating, response);
         }
 
         if (config.enabled) {

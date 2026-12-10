@@ -13,7 +13,8 @@ final class TokenStore {
 
     static final class Entry {
         final String identity;
-        volatile Jwt jwt;
+        /** The freshest credential for this session: a JWT or an opaque session cookie. */
+        volatile Credential credential;
         volatile String source = "";
         volatile long lastSeenMs;
         volatile boolean pinned;
@@ -43,14 +44,26 @@ final class TokenStore {
         final AtomicLong refreshes = new AtomicLong();
         final AtomicLong keepAlives = new AtomicLong();
 
-        Entry(String identity, Jwt jwt) {
+        Entry(String identity, Credential credential) {
             this.identity = identity;
-            this.jwt = jwt;
+            this.credential = credential;
+        }
+
+        /** The credential's claims, when it has any. Null for an opaque session cookie. */
+        Jwt jwt() {
+            Credential c = credential;
+            return c instanceof Jwt j ? j : null;
+        }
+
+        /** The cookie this session is followed by, or null when it is a JWT session. */
+        SessionCookie cookie() {
+            Credential c = credential;
+            return c instanceof SessionCookie sc ? sc : null;
         }
 
         /** What to call this identity in the UI and in log lines. */
         String name() {
-            return alias != null && !alias.isBlank() ? alias : jwt.label();
+            return alias != null && !alias.isBlank() ? alias : credential.label();
         }
 
         String refreshRequestSummary() {
@@ -95,12 +108,12 @@ final class TokenStore {
      * Records a sighting. Returns true when this token became the identity's newest,
      * which is what the UI reports as a refresh.
      */
-    boolean observe(Jwt jwt, String rawIdentity, String source) {
+    boolean observe(Credential credential, String rawIdentity, String source) {
         String identity = resolve(rawIdentity);
         boolean[] replaced = {false};
         Entry e = byIdentity.computeIfAbsent(identity, k -> {
             replaced[0] = true;
-            Entry fresh = new Entry(k, jwt);
+            Entry fresh = new Entry(k, credential);
             fresh.source = source;
             return fresh;
         });
@@ -108,8 +121,8 @@ final class TokenStore {
         e.lastSeenMs = System.currentTimeMillis();
         if (!replaced[0]) {
             synchronized (e) {
-                if (jwt.fresherThan(e.jwt)) {
-                    e.jwt = jwt;
+                if (credential.fresherThan(e.credential)) {
+                    e.credential = credential;
                     e.source = source;
                     e.refreshes.incrementAndGet();
                     replaced[0] = true;
@@ -142,19 +155,19 @@ final class TokenStore {
     }
 
     /** The newest token for an identity, when it beats the one in hand. */
-    Jwt fresherThan(String identity, Jwt current) {
+    Credential fresherThan(String identity, Credential current) {
         Entry e = byIdentity.get(resolve(identity));
         if (e == null || e.pinned) {
             return null;
         }
-        Jwt best = e.jwt;
+        Credential best = e.credential;
         return best != null && best.fresherThan(current) ? best : null;
     }
 
     /** The newest token for an identity, whatever is in hand. Used by swap rules. */
-    Jwt freshest(String identity) {
+    Credential freshest(String identity) {
         Entry e = byIdentity.get(resolve(identity));
-        return e == null ? null : e.jwt;
+        return e == null ? null : e.credential;
     }
 
     String name(String identity) {
@@ -179,7 +192,7 @@ final class TokenStore {
     List<Entry> replayTargets() {
         List<Entry> out = new ArrayList<>();
         for (Entry e : byIdentity.values()) {
-            if (e.replayAs && e.jwt != null) {
+            if (e.replayAs && e.credential != null) {
                 out.add(e);
             }
         }
@@ -190,7 +203,7 @@ final class TokenStore {
     List<Entry> subjects() {
         List<Entry> out = new ArrayList<>();
         for (Entry e : byIdentity.values()) {
-            if (e.testSubject && e.jwt != null) {
+            if (e.testSubject && e.credential != null) {
                 out.add(e);
             }
         }

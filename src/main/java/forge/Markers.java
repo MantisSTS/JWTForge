@@ -32,6 +32,43 @@ final class Markers {
     private Markers() {
     }
 
+    /**
+     * Candidate identifying values for one credential.
+     *
+     * <p>A JWT supplies its own from its claims. An opaque session cookie has none to
+     * give, so it uses the values the operator typed in against that session: without
+     * them, leak detection for a cookie session can only ever compare similarity.
+     */
+    static Set<String> of(Credential credential) {
+        if (credential instanceof Jwt jwt) {
+            return of(jwt);
+        }
+        if (credential instanceof SessionCookie cookie) {
+            Set<String> out = new LinkedHashSet<>();
+            for (String value : cookie.markers()) {
+                if (usable(value)) {
+                    out.add(value);
+                }
+                int at = value.indexOf('@');
+                if (at > 0 && usable(value.substring(0, at))) {
+                    out.add(value.substring(0, at));
+                }
+            }
+            return out;
+        }
+        return new LinkedHashSet<>();
+    }
+
+    /**
+     * The values that identify {@code subject} and nobody else in the comparison, so a
+     * shared issuer, tenant or role name never counts as a leak.
+     */
+    static Set<String> distinctive(Credential subject, Credential other) {
+        Set<String> mine = of(subject);
+        mine.removeAll(of(other));
+        return mine;
+    }
+
     /** Candidate identifying values for one token. */
     static Set<String> of(Jwt jwt) {
         Set<String> out = new LinkedHashSet<>();
@@ -58,16 +95,6 @@ final class Markers {
             }
         }
         return out;
-    }
-
-    /**
-     * The values that identify {@code subject} and nobody else in the comparison, so a
-     * shared issuer, tenant or role name never counts as a leak.
-     */
-    static Set<String> distinctive(Jwt subject, Jwt other) {
-        Set<String> mine = of(subject);
-        mine.removeAll(of(other));
-        return mine;
     }
 
     /** Markers present in a response body, matched without regard to case. */

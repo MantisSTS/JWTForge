@@ -40,15 +40,20 @@ final class SessionKeeper {
     private final MontoyaApi api;
     private final Config config;
     private final TokenStore store;
+    private final CookieTracker cookies;
+    private final Detector detector;
     private final ForgeTab tab;
     private final ScheduledExecutorService executor;
 
     private volatile long lastTickMs;
 
-    SessionKeeper(MontoyaApi api, Config config, TokenStore store, ForgeTab tab) {
+    SessionKeeper(MontoyaApi api, Config config, TokenStore store, CookieTracker cookies,
+            ForgeTab tab) {
         this.api = api;
         this.config = config;
         this.store = store;
+        this.cookies = cookies;
+        this.detector = new Detector(config);
         this.tab = tab;
         this.executor = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "jwt-forge-keeper");
@@ -110,14 +115,14 @@ final class SessionKeeper {
 
     private void maybeRefresh(TokenStore.Entry entry) {
         HttpRequest refreshRequest = entry.refreshRequest;
-        if (!entry.keepAlive || refreshRequest == null || entry.jwt == null) {
+        if (!entry.keepAlive || refreshRequest == null || entry.credential == null) {
             return;
         }
         long now = System.currentTimeMillis();
         if (now - entry.lastKeepAliveMs < backoffSeconds(entry) * 1000L) {
             return;
         }
-        Long secondsLeft = entry.jwt.secondsLeft();
+        Long secondsLeft = entry.credential.secondsLeft();
         boolean due = secondsLeft == null
                 ? now - entry.lastKeepAliveMs >= config.keepAliveNoExpiryIntervalSeconds * 1000L
                 : secondsLeft <= config.keepAliveLeadSeconds;
@@ -132,12 +137,13 @@ final class SessionKeeper {
         }
 
         entry.lastKeepAliveMs = now;
-        String before = entry.jwt.raw;
-        Jwt previous = entry.jwt;
+        String before = entry.credential.raw();
+        Credential previous = entry.credential;
 
         // The bypass header stops our own handler from rewriting or role-swapping this
         // request. Burp strips it again on the way out.
-        HttpRequest request = Freshen.refreshed(refreshRequest, store, config.volatileClaims())
+        HttpRequest request = Freshen
+                .refreshed(refreshRequest, store, cookies, config.volatileClaims())
                 .withAddedHeader(Config.BYPASS_HEADER, "off");
         if (config.keepAliveUseCookieJar) {
             request = Cookies.refreshed(request, api.http().cookieJar().cookies());
@@ -155,22 +161,33 @@ final class SessionKeeper {
             if (config.keepAliveStoreCookies) {
                 storedCookies = storeCookies(result.response(), request);
             }
+            // A rotated session cookie is this session moving on, exactly as a new token is.
+            cookies.observeResponse(request, result.response());
         }
 
         TokenStore.Entry live = entry;
-        boolean refreshed = entry.jwt != null && !entry.jwt.raw.equals(before);
+        boolean refreshed = entry.credential != null && !entry.credential.raw().equals(before);
+
+        // An opaque session usually extends server-side with nothing new on the wire, so
+        // "no new credential" cannot mean failure here. The response not looking like a
+        // refusal is the only oracle there is.
+        boolean opaque = previous instanceof SessionCookie;
+        if (!refreshed && opaque && result.hasResponse()) {
+            refreshed = !looksRefused(result.response(), status);
+        }
 
         // The provider re-issued, but the new token's claims differ enough to fingerprint
         // as somebody else. Same subject and same kind of token means it is this session,
         // so carry the keepalive across rather than counting a failure and stalling.
-        if (!refreshed && config.keepAliveFollowReissue) {
-            String reissued = reissueOf(previous, learned);
+        if (!refreshed && !opaque && config.keepAliveFollowReissue) {
+            String reissued = reissueOf(previous instanceof Jwt p ? p : null, learned);
             if (reissued != null) {
                 live = store.adopt(entry.identity, reissued);
-                refreshed = live != null && live.jwt != null;
+                refreshed = live != null && live.credential != null;
                 if (refreshed) {
                     tab.log("keepalive followed " + entry.name() + " to a re-issued token whose"
-                            + " claims changed (" + Jwt.describeDrift(previous, live.jwt)
+                            + " claims changed ("
+                            + Jwt.describeDrift(previous instanceof Jwt j ? j : null, live.jwt())
                             + "). Requests still holding the old token are refreshed to it.");
                 }
             }
@@ -181,7 +198,7 @@ final class SessionKeeper {
 
         if (refreshed) {
             live.keepAliveFailures = 0;
-            Long left = live.jwt.secondsLeft();
+            Long left = live.credential.secondsLeft();
             live.keepAliveStatus = "refreshed " + CLOCK.format(Instant.now())
                     + " (" + status + (left == null ? "" : ", " + left + "s left")
                     + (storedCookies > 0 ? ", " + storedCookies + " cookie"
@@ -204,6 +221,27 @@ final class SessionKeeper {
                         + " again and set the refresh request by hand.");
             }
         }
+    }
+
+    /**
+     * Whether a keepalive response reads as a refusal. Used for opaque sessions, where
+     * a successful extension leaves no trace in the response at all, so the only thing
+     * that can be checked is that we were not bounced to a login.
+     */
+    private boolean looksRefused(HttpResponse response, short status) {
+        if (status == 0 || status >= 500) {
+            return true;
+        }
+        if (config.enforcedStatuses().contains((int) status)) {
+            return true;
+        }
+        if (status >= 300 && status < 400) {
+            String location = response.headerValue("Location");
+            if (location != null && detector.looksLikeDenial(location)) {
+                return true;
+            }
+        }
+        return detector.looksLikeDenial(response.bodyToString());
     }
 
     /**
